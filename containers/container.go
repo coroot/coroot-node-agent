@@ -852,7 +852,7 @@ func (c *Container) onL7Request(pid uint32, fd uint64, timestamp uint64, r *l7.R
 	}
 	var trace *tracing.Trace
 	if !ebpfTracesDisabled {
-		trace = c.tracer.NewTrace(conn.DestinationKey.ActualDestinationIfKnown())
+		trace = c.tracer.NewTrace(conn.DestinationKey.ActualDestinationIfKnown(), r.IsTLS)
 	}
 	switch r.Protocol {
 	case l7.ProtocolHTTP:
