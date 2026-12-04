@@ -1,6 +1,7 @@
 package containers
 
 import (
+	"strconv"
 	"time"
 
 	"github.com/coroot/coroot-node-agent/common"
@@ -66,7 +67,12 @@ func (m *L7Metrics) observe(status, method string, duration time.Duration) {
 	}
 }
 
-type L7Stats map[l7.Protocol]map[common.DestinationKey]*L7Metrics // protocol -> dst:actual_dst -> metrics
+type l7StatsKey struct {
+	common.DestinationKey
+	tls bool
+}
+
+type L7Stats map[l7.Protocol]map[l7StatsKey]*L7Metrics // protocol -> dst:actual_dst:tls -> metrics
 
 func newL7Metrics(protocol l7.Protocol, requests map[l7.Protocol]prometheus.CounterOpts, latency map[l7.Protocol]prometheus.HistogramOpts, constLabels prometheus.Labels) *L7Metrics {
 	cOpts, ok := requests[protocol]
@@ -91,22 +97,27 @@ func newL7Metrics(protocol l7.Protocol, requests map[l7.Protocol]prometheus.Coun
 	return m
 }
 
-func (s L7Stats) get(protocol l7.Protocol, key common.DestinationKey) *L7Metrics {
+func (s L7Stats) get(protocol l7.Protocol, key common.DestinationKey, tls bool) *L7Metrics {
 	if protocol == l7.ProtocolHTTP2 {
 		protocol = l7.ProtocolHTTP
 	}
 	protoStats := s[protocol]
 	if protoStats == nil {
-		protoStats = map[common.DestinationKey]*L7Metrics{}
+		protoStats = map[l7StatsKey]*L7Metrics{}
 		s[protocol] = protoStats
 	}
-	m := protoStats[key]
+	k := l7StatsKey{DestinationKey: key, tls: tls}
+	m := protoStats[k]
 	if m == nil {
-		constLabels := prometheus.Labels{"destination": key.DestinationLabelValue(), "actual_destination": key.ActualDestinationLabelValue()}
+		constLabels := prometheus.Labels{
+			"destination":        key.DestinationLabelValue(),
+			"actual_destination": key.ActualDestinationLabelValue(),
+			"tls":                strconv.FormatBool(tls),
+		}
 		if m = newL7Metrics(protocol, L7Requests, L7Latency, constLabels); m == nil {
 			return nil
 		}
-		protoStats[key] = m
+		protoStats[k] = m
 	}
 	return m
 }
