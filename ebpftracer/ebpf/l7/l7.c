@@ -68,7 +68,7 @@ struct l7_event {
     __u8 protocol;
     __u8 method;
     __u8 is_inbound;
-    __u8 padding;
+    __u8 is_tls;
     __u32 statement_id;
     __u64 payload_size;
     char payload[MAX_PAYLOAD_SIZE];
@@ -189,10 +189,11 @@ struct user_msghdr {
 };
 
 static inline __attribute__((__always_inline__))
-void send_event(void *ctx, struct l7_event *e, struct connection_id cid, struct connection *conn) {
+void send_event(void *ctx, struct l7_event *e, struct connection_id cid, struct connection *conn, __u16 is_tls) {
     e->connection_timestamp = conn->timestamp;
     e->fd = cid.fd;
     e->pid = cid.pid;
+    e->is_tls = is_tls ? 1 : 0;
     __u64 size = e->payload_size;
     TRUNCATE_PAYLOAD_SIZE(size);
     bpf_perf_event_output(ctx, &l7_events, BPF_F_CURRENT_CPU, e, __builtin_offsetof(struct l7_event, payload) + size);
@@ -348,7 +349,7 @@ int handle_request(void *ctx, struct connection_id cid, struct connection *conn,
             e->is_inbound = 0;
             e->payload_size = size;
             COPY_PAYLOAD(e->payload, size, payload);
-            send_event(ctx, e, cid, conn);
+            send_event(ctx, e, cid, conn, is_tls);
             return 0;
         }
         req->protocol = PROTOCOL_POSTGRES;
@@ -370,7 +371,7 @@ int handle_request(void *ctx, struct connection_id cid, struct connection *conn,
             e->is_inbound = 0;
             e->payload_size = size;
             COPY_PAYLOAD(e->payload, size, payload);
-            send_event(ctx, e, cid, conn);
+            send_event(ctx, e, cid, conn, is_tls);
             return 0;
         }
         req->protocol = PROTOCOL_MYSQL;
@@ -386,7 +387,7 @@ int handle_request(void *ctx, struct connection_id cid, struct connection *conn,
             e->method = METHOD_PRODUCE;
             e->status = STATUS_OK;
             e->is_inbound = 0;
-            send_event(ctx, e, cid, conn);
+            send_event(ctx, e, cid, conn, is_tls);
         }
         return 0;
     } else if (!conn->is_inbound && nats_method(payload, size) == METHOD_PRODUCE) {
@@ -398,7 +399,7 @@ int handle_request(void *ctx, struct connection_id cid, struct connection *conn,
         e->method = METHOD_PRODUCE;
         e->status = STATUS_OK;
         e->is_inbound = 0;
-        send_event(ctx, e, cid, conn);
+        send_event(ctx, e, cid, conn, is_tls);
         return 0;
     } else if (is_cassandra_request(payload, size, &k.stream_id)) {
         req->protocol = PROTOCOL_CASSANDRA;
@@ -413,7 +414,7 @@ int handle_request(void *ctx, struct connection_id cid, struct connection *conn,
         e->duration = bpf_ktime_get_ns();
         e->payload_size = size;
         COPY_PAYLOAD(e->payload, size, payload);
-        send_event(ctx, e, cid, conn);
+        send_event(ctx, e, cid, conn, is_tls);
         return 0;
     } else if (is_clickhouse_query(payload, size)) {
         req->protocol = PROTOCOL_CLICKHOUSE;
@@ -609,7 +610,7 @@ int handle_response(void *ctx, struct connection_id cid, struct connection *conn
                 e->protocol = PROTOCOL_RABBITMQ;
                 e->method = METHOD_CONSUME;
                 e->status = STATUS_OK;
-                send_event(ctx, e, cid, conn);
+                send_event(ctx, e, cid, conn, is_tls);
             }
             return 0;
         }
@@ -617,7 +618,7 @@ int handle_response(void *ctx, struct connection_id cid, struct connection *conn
             e->protocol = PROTOCOL_NATS;
             e->method = METHOD_CONSUME;
             e->status = STATUS_OK;
-            send_event(ctx, e, cid, conn);
+            send_event(ctx, e, cid, conn, is_tls);
             return 0;
         }
     }
@@ -634,7 +635,7 @@ int handle_response(void *ctx, struct connection_id cid, struct connection *conn
             e->duration = bpf_ktime_get_ns() - req->ns;
             e->payload_size = ret;
             COPY_PAYLOAD(e->payload, ret, payload);
-            send_event(ctx, e, cid, conn);
+            send_event(ctx, e, cid, conn, is_tls);
             bpf_map_delete_elem(&active_l7_requests, &k);
             return 0;
         } else if (is_cassandra_response(payload, ret, &k.stream_id, &e->status)) {
@@ -649,7 +650,7 @@ int handle_response(void *ctx, struct connection_id cid, struct connection *conn
             e->duration = bpf_ktime_get_ns();
             e->payload_size = ret;
             COPY_PAYLOAD(e->payload, ret, payload);
-            send_event(ctx, e, cid, conn);
+            send_event(ctx, e, cid, conn, is_tls);
             return 0;
         } else {
             return 0;
@@ -707,7 +708,7 @@ int handle_response(void *ctx, struct connection_id cid, struct connection *conn
         return 0;
     }
     e->duration = bpf_ktime_get_ns() - req->ns;
-    send_event(ctx, e, cid, conn);
+    send_event(ctx, e, cid, conn, is_tls);
     return 0;
 }
 

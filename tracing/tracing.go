@@ -17,7 +17,7 @@ import (
 	"go.opentelemetry.io/otel/sdk/resource"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	semconv "go.opentelemetry.io/otel/semconv/v1.18.0"
-	semconv130 "go.opentelemetry.io/otel/semconv/v1.30.0" // GenAI attributes only; the other attribute names must stay as in v1.18.0
+	semconv130 "go.opentelemetry.io/otel/semconv/v1.30.0" // GenAI and TLS attributes only; the other attribute names must stay as in v1.18.0
 	"go.opentelemetry.io/otel/trace"
 	"k8s.io/klog/v2"
 )
@@ -109,10 +109,11 @@ func GetContainerTracer(containerId string) *Tracer {
 	return &Tracer{otel: provider.Tracer("coroot-node-agent", trace.WithInstrumentationVersion(agentVersion))}
 }
 
-func (t *Tracer) NewTrace(destination common.HostPort) *Trace {
+func (t *Tracer) NewTrace(destination common.HostPort, tls bool) *Trace {
 	return &Trace{tracer: t, destination: destination, commonAttrs: []attribute.KeyValue{
 		semconv.NetPeerName(destination.Host()),
 		semconv.NetPeerPort(int(destination.Port())),
+		semconv130.TLSEstablished(tls),
 	}}
 }
 

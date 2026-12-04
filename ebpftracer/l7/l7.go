@@ -219,6 +219,7 @@ type RequestData struct {
 	StatementId uint32
 	Payload     []byte
 	IsInbound   bool
+	IsTLS       bool
 }
 
 func payloadString(b []byte, truncated bool) string {

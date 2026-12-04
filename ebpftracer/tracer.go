@@ -535,6 +535,7 @@ func runEventsReader(name string, r *perf.Reader, ch chan<- Event, typ perfMapTy
 				Method:      l7.Method(raw[33]),
 				StatementId: le.Uint32(raw[36:]),
 				IsInbound:   raw[34] != 0,
+				IsTLS:       raw[35] != 0,
 			}
 			payload := raw[l7EventHeaderSize:]
 			if size := min(le.Uint64(raw[40:]), MaxPayloadSize-1, uint64(len(payload))); size > 0 {
