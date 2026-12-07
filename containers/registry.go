@@ -396,6 +396,18 @@ func (r *Registry) getOrCreateContainer(pid uint32) *Container {
 	if strings.HasSuffix(cg.Id, "(deleted)") {
 		return nil
 	}
+	// PVE LXC guests: attribute every process to the guest's ROOT cgroup.
+	// The host kernel reports a guest process with its full leaf path (e.g.
+	// /lxc/114/ns/system.slice/sshd.service). Attributing the workload to
+	// whichever leaf was seen first makes cpu/memory/io describe a single
+	// service and sends every later guest process down the "id conflict"
+	// branch. Normalizing BEFORE the containersByCgroupId lookup lets the
+	// existing dedup collapse all guest processes onto one container.
+	if cg.ContainerType == cgroup.ContainerTypeLxc && cg.ContainerId != "" && !strings.HasPrefix(cg.ContainerId, "/") {
+		if root := cgroup.NewLxcRootCgroup(cg.ContainerId); root != nil {
+			cg = root
+		}
+	}
 	if c := r.containersByCgroupId[cg.Id]; c != nil {
 		r.containersByPid[pid] = c
 		c.ensureProcess(pid)
@@ -571,6 +583,18 @@ func calcId(cg *cgroup.Cgroup, md *ContainerMetadata) ContainerID {
 		return ContainerID(cg.ContainerId)
 	case cgroup.ContainerTypeTalosRuntime:
 		return ContainerID(cg.ContainerId)
+	case cgroup.ContainerTypeLxc:
+		// PVE LXC guest. getOrCreateContainer has already normalized the
+		// PVE-form cgroup to the guest root, so ContainerId is the bare CT id
+		// here; the lxc.payload.* form already carries a "/lxc/..." path id and
+		// passes through untouched.
+		if cg.ContainerId == "" {
+			return ""
+		}
+		if strings.HasPrefix(cg.ContainerId, "/") {
+			return ContainerID(cg.ContainerId)
+		}
+		return lxcWorkloadId(cg.ContainerId)
 	case cgroup.ContainerTypeDocker, cgroup.ContainerTypeContainerd, cgroup.ContainerTypeSandbox, cgroup.ContainerTypeCrio:
 	default:
 		return ""
