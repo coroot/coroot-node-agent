@@ -2,10 +2,12 @@ package ebpftracer
 
 import (
 	"bufio"
+	"fmt"
 	"os"
 	"strings"
 
 	"github.com/cilium/ebpf/link"
+	"github.com/coroot/coroot-node-agent/flags"
 	"github.com/coroot/coroot-node-agent/proc"
 	"golang.org/x/exp/maps"
 	"k8s.io/klog/v2"
@@ -30,7 +32,7 @@ func (t *Tracer) AttachNodejsProbes(pid uint32, exe string) *UprobeKey {
 
 	for _, libPath := range append(getLibuv(pid), proc.Path(pid, "root", exe)) {
 		key, ok := t.AcquireGlobalUprobe(libPath, func() []link.Link {
-			links, err := t.attachNodejsUprobes(libPath)
+			links, err := t.attachNodejsUprobes(pid, libPath)
 			if err != nil {
 				log(libPath, "failed to attach Node.js uprobes", err)
 				return nil
@@ -45,7 +47,7 @@ func (t *Tracer) AttachNodejsProbes(pid uint32, exe string) *UprobeKey {
 	return nil
 }
 
-func (t *Tracer) attachNodejsUprobes(libPath string) ([]link.Link, error) {
+func (t *Tracer) attachNodejsUprobes(pid uint32, libPath string) ([]link.Link, error) {
 	exe, err := link.OpenExecutable(libPath)
 	if err != nil {
 		return nil, err
@@ -92,7 +94,40 @@ func (t *Tracer) attachNodejsUprobes(libPath string) ([]link.Link, error) {
 			break
 		}
 	}
+	if *flags.EnableNodejsTLS && !t.disableL7Tracing && t.uprobes["nodejs_tls_write"] != nil {
+		if specs := nodejsTLSProbes(ef); len(specs) > 0 {
+			log := uprobeLog(pid, " lib="+libPath)
+			if tls := t.attachUprobes(libPath, ef, specs, log); len(tls) > 0 {
+				links = append(links, tls...)
+				log("Node.js TLS uprobes attached", nil)
+			}
+		}
+	}
 	return links, nil
+}
+
+func nodejsTLSProbes(ef *ELFFile) []uprobeSpec {
+	if _, err := ef.GetSymbol("SSL_read"); err != nil {
+		return nil
+	}
+	// The adjusting thunks take StreamBase or StreamListener as their first argument.
+	for _, offset := range []int{56, 72, 80} {
+		if _, err := ef.GetSymbol(fmt.Sprintf("_ZThn%d_N4node6crypto7TLSWrap12OnStreamReadElRK8uv_buf_t", offset+64)); err != nil {
+			continue
+		}
+		prefix := fmt.Sprintf("_ZThn%d_N4node", offset)
+		parser := "11http_parser6Parser"
+		if offset == 56 {
+			parser = "12_GLOBAL__N_16Parser"
+		}
+		return []uprobeSpec{
+			{symbol: prefix + "6crypto7TLSWrap7DoWriteEPNS_9WriteWrapEP8uv_buf_tmP11uv_stream_s", uprobe: "nodejs_tls_write"},
+			{symbol: "_ZN4node22EmitToJSStreamListener12OnStreamReadElRK8uv_buf_t", uprobe: "nodejs_tls_read"},
+			{symbol: prefix + parser + "12OnStreamReadElRK8uv_buf_t", uprobe: "nodejs_tls_read"},
+			{symbol: prefix + "5http212Http2Session12OnStreamReadElRK8uv_buf_t", uprobe: "nodejs_tls_read"},
+		}
+	}
+	return nil
 }
 
 func getLibuv(pid uint32) []string {

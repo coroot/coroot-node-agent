@@ -81,6 +81,9 @@ int name(struct pt_regs *ctx)
 #include "l7/openssl.c"
 #include "l7/rustls.c"
 #include "l7/java_tls.c"
+#if __KERNEL_FROM >= 506
+#include "l7/nodejs.c"
+#endif
 #else
 #include "tcp/bytes.c"
 #endif
