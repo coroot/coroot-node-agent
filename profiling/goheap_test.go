@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"syscall"
 	"testing"
+	"time"
 
 	"github.com/coroot/coroot-node-agent/proc"
 	"github.com/stretchr/testify/assert"
@@ -153,6 +154,84 @@ func TestReadBucketsUnreadable(t *testing.T) {
 	got, err := readBuckets(r, start+0x100, memRecordCycleSizeLegacy)
 	assert.Error(t, err)
 	assert.Nil(t, got)
+}
+
+func profileTotals(profiles []goHeapProfile) map[string]int64 {
+	res := map[string]int64{}
+	for _, p := range profiles {
+		for _, s := range p.Prof.Sample {
+			res[p.Type] += s.Value[0]
+		}
+	}
+	return res
+}
+
+func profileDuration(profiles []goHeapProfile, typ string) time.Duration {
+	for _, p := range profiles {
+		if p.Type == typ {
+			return time.Duration(p.Prof.DurationNanos)
+		}
+	}
+	return 0
+}
+
+// A failed collection must keep the previous state, and the next successful one must report
+// the alloc deltas accumulated since the last successful collection over that whole period.
+func TestCollectHeapProfileAfterFailedCollection(t *testing.T) {
+	const (
+		start    = 0x7f0000100000
+		mbuckets = 0x500000
+		interval = time.Minute
+	)
+	mem := &fakeProcMem{regions: []fakeRegion{
+		{start: mbuckets, data: make([]byte, 0x1000)},
+		{start: start, data: make([]byte, 0x10000)},
+	}}
+	binary.LittleEndian.PutUint64(mem.regions[0].data, start+0x100)
+	target := goHeapTarget{mbucketsAddr: mbuckets, memRecordCycleSize: memRecordCycleSizeLegacy}
+	buckets := []fakeBucket{
+		{addr: start + 0x100, size: 64, stk: []uint64{0x401000}, allocs: 1000, frees: 900},
+		{addr: start + 0x200, size: 1024, stk: []uint64{0x402000}, allocs: 50, frees: 10},
+	}
+	t0 := time.Unix(1_800_000_000, 0)
+	r := newMemReader()
+
+	mem.writeBuckets(buckets, target.memRecordCycleSize)
+	profiles, prev, err := collectHeapProfileFrom(mem, target, t0, interval, nil, goHeapPrevState{}, r)
+	require.NoError(t, err)
+	assert.Equal(t, map[string]int64{
+		profileTypeInuseObjects: 100 + 40,
+		profileTypeInuseSpace:   100*64 + 40*1024,
+	}, profileTotals(profiles), "the first collection has no alloc deltas")
+
+	// The second bucket becomes unreadable: the collection fails and prev is kept.
+	buckets[0].allocs, buckets[1].allocs = 1100, 70
+	mem.writeBuckets(buckets, target.memRecordCycleSize)
+	binary.LittleEndian.PutUint64(mem.regions[1].data[0x100+8:], 0x7f0000900000)
+	_, prevAfterError, err := collectHeapProfileFrom(mem, target, t0.Add(interval), interval, nil, prev, r)
+	require.Error(t, err)
+	assert.Equal(t, prev, prevAfterError)
+
+	buckets[0].allocs, buckets[1].allocs = 1200, 90
+	mem.writeBuckets(buckets, target.memRecordCycleSize)
+	t2 := t0.Add(2 * interval)
+	profiles, prev, err = collectHeapProfileFrom(mem, target, t2, interval, nil, prevAfterError, r)
+	require.NoError(t, err)
+	assert.Equal(t, map[string]int64{
+		profileTypeAllocObjects: 200 + 40,
+		profileTypeAllocSpace:   200*64 + 40*1024,
+		profileTypeInuseObjects: 300 + 80,
+		profileTypeInuseSpace:   300*64 + 80*1024,
+	}, profileTotals(profiles))
+	assert.Equal(t, 2*interval, profileDuration(profiles, profileTypeAllocObjects))
+	assert.Equal(t, 2*interval, profileDuration(profiles, profileTypeAllocSpace))
+	assert.Equal(t, t2, prev.collectedAt)
+
+	profiles, _, err = collectHeapProfileFrom(mem, target, t2.Add(interval), interval, nil, prev, r)
+	require.NoError(t, err)
+	assert.Equal(t, interval, profileDuration(profiles, profileTypeAllocObjects))
+	_, ok := profileTotals(profiles)[profileTypeAllocObjects]
+	assert.False(t, ok, "no allocations since the previous collection")
 }
 
 // heapTotals is printed by heapTestProgram and computed from the buckets read by the agent.

@@ -60,7 +60,12 @@ type goHeapProfile struct {
 	Prof *profile.Profile
 }
 
-type goHeapPrevState map[uint64]prevValues
+// goHeapPrevState holds the cumulative alloc counters of the last successful collection.
+// A failed collection keeps it, so the next alloc deltas span the time since collectedAt.
+type goHeapPrevState struct {
+	collectedAt time.Time
+	values      map[uint64]prevValues
+}
 
 type prevValues struct {
 	allocObjects int64
@@ -161,13 +166,26 @@ type bucketData struct {
 	active memRecordCycle
 }
 
-func collectHeapProfile(pid uint32, target goHeapTarget, duration time.Duration, symCache *symtab.SymbolCache, prev goHeapPrevState, r *memReader) ([]goHeapProfile, goHeapPrevState, error) {
+func collectHeapProfile(pid uint32, target goHeapTarget, interval time.Duration, symCache *symtab.SymbolCache, prev goHeapPrevState, r *memReader) ([]goHeapProfile, goHeapPrevState, error) {
 	memPath := proc.Path(pid, "mem")
 	mem, err := os.Open(memPath)
 	if err != nil {
 		return nil, prev, fmt.Errorf("open %s: %w", memPath, err)
 	}
 	defer mem.Close()
+
+	var resolver func(uint64) string
+	if symCache != nil {
+		if pt := symCache.GetProcTableCached(symtab.PidKey(pid)); pt != nil {
+			resolver = func(pc uint64) string {
+				return pt.Resolve(pc).Name
+			}
+		}
+	}
+	return collectHeapProfileFrom(mem, target, time.Now(), interval, resolver, prev, r)
+}
+
+func collectHeapProfileFrom(mem io.ReaderAt, target goHeapTarget, now time.Time, interval time.Duration, resolver func(uint64) string, prev goHeapPrevState, r *memReader) ([]goHeapProfile, goHeapPrevState, error) {
 	r.reset(mem)
 
 	head, err := readUint64(mem, target.mbucketsAddr)
@@ -189,16 +207,7 @@ func collectHeapProfile(pid uint32, target goHeapTarget, duration time.Duration,
 		return nil, prev, nil
 	}
 
-	var resolver func(uint64) string
-	if symCache != nil {
-		if pt := symCache.GetProcTableCached(symtab.PidKey(pid)); pt != nil {
-			resolver = func(pc uint64) string {
-				return pt.Resolve(pc).Name
-			}
-		}
-	}
-
-	profiles, newPrev := buildProfiles(buckets, resolver, duration, prev)
+	profiles, newPrev := buildProfiles(buckets, resolver, now, interval, prev)
 	return profiles, newPrev, nil
 }
 
@@ -320,7 +329,7 @@ func parseMemRecordCycle(rec []byte, size uint64) memRecordCycle {
 	return c
 }
 
-func buildProfiles(buckets []bucketData, resolve func(uint64) string, duration time.Duration, prev goHeapPrevState) ([]goHeapProfile, goHeapPrevState) {
+func buildProfiles(buckets []bucketData, resolve func(uint64) string, now time.Time, interval time.Duration, prev goHeapPrevState) ([]goHeapProfile, goHeapPrevState) {
 	locMap := map[uint64]*profile.Location{}
 	funcMap := map[string]*profile.Function{}
 	samples := map[uint64]*sampleAcc{}
@@ -373,15 +382,21 @@ func buildProfiles(buckets []bucketData, resolve func(uint64) string, duration t
 		s.inuseBytes += inuseBytes
 	}
 
-	hasPrev := prev != nil
-	curr := make(goHeapPrevState, len(samples))
+	hasPrev := !prev.collectedAt.IsZero()
+	duration := interval
+	if hasPrev {
+		if elapsed := now.Sub(prev.collectedAt); elapsed > 0 {
+			duration = elapsed
+		}
+	}
+	curr := goHeapPrevState{collectedAt: now, values: make(map[uint64]prevValues, len(samples))}
 	for key, s := range samples {
-		curr[key] = prevValues{
+		curr.values[key] = prevValues{
 			allocObjects: s.allocObjects,
 			allocBytes:   s.allocBytes,
 		}
 		if hasPrev {
-			p := prev[key]
+			p := prev.values[key]
 			deltaObjects := s.allocObjects - p.allocObjects
 			deltaBytes := s.allocBytes - p.allocBytes
 			if deltaObjects < 0 {
@@ -400,23 +415,23 @@ func buildProfiles(buckets []bucketData, resolve func(uint64) string, duration t
 		allFuncs = append(allFuncs, fn)
 	}
 
-	now := time.Now().UnixNano()
+	timeNanos := now.UnixNano()
 	periodType := &profile.ValueType{Type: "space", Unit: "bytes"}
 	var result []goHeapProfile
 
 	if hasPrev {
 		result = append(result,
-			emitProfile(profileTypeAllocObjects, "count", periodType, allFuncs, samples, now, duration,
+			emitProfile(profileTypeAllocObjects, "count", periodType, allFuncs, samples, timeNanos, duration,
 				func(s *sampleAcc) int64 { return s.allocObjects }),
-			emitProfile(profileTypeAllocSpace, "bytes", periodType, allFuncs, samples, now, duration,
+			emitProfile(profileTypeAllocSpace, "bytes", periodType, allFuncs, samples, timeNanos, duration,
 				func(s *sampleAcc) int64 { return s.allocBytes }),
 		)
 	}
 
 	result = append(result,
-		emitProfile(profileTypeInuseObjects, "count", periodType, allFuncs, samples, now, duration,
+		emitProfile(profileTypeInuseObjects, "count", periodType, allFuncs, samples, timeNanos, duration,
 			func(s *sampleAcc) int64 { return s.inuseObjects }),
-		emitProfile(profileTypeInuseSpace, "bytes", periodType, allFuncs, samples, now, duration,
+		emitProfile(profileTypeInuseSpace, "bytes", periodType, allFuncs, samples, timeNanos, duration,
 			func(s *sampleAcc) int64 { return s.inuseBytes }),
 	)
 
@@ -456,7 +471,7 @@ func emitProfile(typeName, unit string, periodType *profile.ValueType,
 	return goHeapProfile{Type: typeName, Prof: prof}
 }
 
-func readUint64(f *os.File, addr uint64) (uint64, error) {
+func readUint64(f io.ReaderAt, addr uint64) (uint64, error) {
 	buf := make([]byte, 8)
 	if _, err := f.ReadAt(buf, int64(addr)); err != nil {
 		return 0, err
