@@ -29,6 +29,7 @@ const (
 	ProtocolZookeeper    Protocol = 15
 	ProtocolFoundationDB Protocol = 16
 	ProtocolLLM          Protocol = 17 // not a wire protocol: HTTP requests to LLM inference APIs
+	ProtocolLongPoll     Protocol = 18 // not a wire protocol: HTTP long-poll requests
 )
 
 func (p Protocol) String() string {
@@ -67,6 +68,8 @@ func (p Protocol) String() string {
 		return "FoundationDB"
 	case ProtocolLLM:
 		return "LLM"
+	case ProtocolLongPoll:
+		return "LongPoll"
 	}
 	return "UNKNOWN:" + strconv.Itoa(int(p))
 }

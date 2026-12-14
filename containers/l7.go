@@ -13,7 +13,16 @@ type L7Metrics struct {
 	Requests    *prometheus.CounterVec
 	Latency     prometheus.Histogram
 	LLM         *L7Metrics
+	LongPoll    *L7Metrics
 	constLabels prometheus.Labels
+}
+
+func (m *L7Metrics) typeLabels(t string) prometheus.Labels {
+	labels := prometheus.Labels{"type": t}
+	for k, v := range m.constLabels {
+		labels[k] = v
+	}
+	return labels
 }
 
 func (m *L7Metrics) observeLLM(status string, duration time.Duration) {
@@ -21,13 +30,20 @@ func (m *L7Metrics) observeLLM(status string, duration time.Duration) {
 		return
 	}
 	if m.LLM == nil {
-		labels := prometheus.Labels{"type": "llm"}
-		for k, v := range m.constLabels {
-			labels[k] = v
-		}
-		m.LLM = newL7Metrics(l7.ProtocolHTTP, L7Requests, L7Latency, labels)
+		m.LLM = newL7Metrics(l7.ProtocolHTTP, L7Requests, L7Latency, m.typeLabels("llm"))
 	}
 	m.LLM.observe(status, "", duration)
+}
+
+// observeLongPoll counts a long-poll request without a latency histogram: it waits for an event by design.
+func (m *L7Metrics) observeLongPoll(status string) {
+	if m == nil {
+		return
+	}
+	if m.LongPoll == nil {
+		m.LongPoll = newL7Metrics(l7.ProtocolHTTP, L7Requests, nil, m.typeLabels("long_poll"))
+	}
+	m.LongPoll.observe(status, "", 0)
 }
 
 func (m *L7Metrics) collect(ch chan<- prometheus.Metric) {
@@ -41,6 +57,7 @@ func (m *L7Metrics) collect(ch chan<- prometheus.Metric) {
 		m.Latency.Collect(ch)
 	}
 	m.LLM.collect(ch)
+	m.LongPoll.collect(ch)
 }
 
 func (m *L7Metrics) observe(status, method string, duration time.Duration) {

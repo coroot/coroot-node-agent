@@ -55,6 +55,7 @@ var (
 		l7.ProtocolZookeeper:    {Name: "container_zookeeper_inbound_requests_total", Help: "Total number of inbound Zookeeper requests"},
 		l7.ProtocolFoundationDB: {Name: "container_foundationdb_inbound_requests_total", Help: "Total number of inbound FoundationDB requests"},
 		l7.ProtocolLLM:          {Name: "container_llm_inbound_requests_total", Help: "Total number of inbound LLM inference requests (excluded from the inbound HTTP metrics)"},
+		l7.ProtocolLongPoll:     {Name: "container_long_poll_inbound_requests_total", Help: "Total number of inbound HTTP long-poll requests (excluded from the inbound HTTP metrics)"},
 	}
 	L7InboundLatency = map[l7.Protocol]prometheus.HistogramOpts{
 		l7.ProtocolHTTP:         {Name: "container_http_inbound_requests_duration_seconds_total", Help: "Histogram of the response time for each inbound HTTP request"},

@@ -28,6 +28,7 @@ type Http2Request struct {
 	Method     string
 	Path       string
 	Scheme     string
+	Class      string // x-request-class header
 	Status     Status
 	GrpcStatus Status
 	Duration   time.Duration
@@ -121,6 +122,10 @@ func (p *Http2Parser) Parse(method Method, payload []byte, kernelTime uint64) []
 				case ":scheme":
 					if req.Scheme == "" && isHttpScheme(hf.Value) {
 						req.Scheme = hf.Value
+					}
+				case requestClassHeader: // HTTP/2 header names are lowercase (RFC 9113, 8.2.1)
+					if req.Class == "" {
+						req.Class = hf.Value
 					}
 				}
 			})

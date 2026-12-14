@@ -861,6 +861,9 @@ func (c *Container) onL7Request(pid uint32, fd uint64, timestamp uint64, r *l7.R
 			if llm := l7.ParseLLMRequest(method, path, r.Payload); llm != nil {
 				stats.observeLLM(r.Status.Http(), r.Duration)
 				trace.HttpRequest(method, path, r.Status, r.Duration, tracing.LLMAttributes(llm)...)
+			} else if l7.IsLongPoll(path, l7.HttpRequestClass(r.Payload)) {
+				stats.observeLongPoll(r.Status.Http())
+				trace.HttpRequest(method, path, r.Status, r.Duration)
 			} else {
 				stats.observe(r.Status.Http(), "", r.Duration)
 				trace.HttpRequest(method, path, r.Status, r.Duration)
@@ -880,6 +883,9 @@ func (c *Container) onL7Request(pid uint32, fd uint64, timestamp uint64, r *l7.R
 				if llm := l7.ParseLLMRequest(req.Method, req.Path, nil); llm != nil {
 					stats.observeLLM(status, req.Duration)
 					trace.Http2Request(req.Method, req.Path, req.Scheme, req.Status, req.GrpcStatus, req.Duration, tracing.LLMAttributes(llm)...)
+				} else if l7.IsLongPoll(req.Path, req.Class) {
+					stats.observeLongPoll(status)
+					trace.Http2Request(req.Method, req.Path, req.Scheme, req.Status, req.GrpcStatus, req.Duration)
 				} else {
 					stats.observe(status, "", req.Duration)
 					trace.Http2Request(req.Method, req.Path, req.Scheme, req.Status, req.GrpcStatus, req.Duration)
@@ -969,6 +975,8 @@ func (c *Container) observeInboundL7(pid uint32, fd uint64, timestamp uint64, r 
 			}
 			if l7.ParseLLMRequest(req.Method, req.Path, nil) != nil {
 				c.l7InboundStats.get(l7.ProtocolLLM).observe(status, "", req.Duration)
+			} else if l7.IsLongPoll(req.Path, req.Class) {
+				c.l7InboundStats.get(l7.ProtocolLongPoll).observe(status, "", 0)
 			} else {
 				stats.observe(status, "", req.Duration)
 			}
@@ -985,6 +993,8 @@ func (c *Container) observeInboundL7(pid uint32, fd uint64, timestamp uint64, r 
 		if !common.HttpFilter.ShouldBeSkipped(path) {
 			if l7.ParseLLMRequest(method, path, r.Payload) != nil { // LLM inference requests are slow by nature, so they are kept out of the HTTP metrics
 				c.l7InboundStats.get(l7.ProtocolLLM).observe(r.Status.Http(), "", r.Duration)
+			} else if l7.IsLongPoll(path, l7.HttpRequestClass(r.Payload)) { // long polls wait for an event by design, so they are kept out of the HTTP metrics
+				c.l7InboundStats.get(l7.ProtocolLongPoll).observe(r.Status.Http(), "", 0)
 			} else {
 				stats.observe(r.Status.Http(), "", r.Duration)
 			}
