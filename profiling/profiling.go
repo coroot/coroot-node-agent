@@ -285,22 +285,22 @@ func collectAsyncProfilerProfiles() {
 func collectGoHeapProfiles() {
 	targetFinder.lock.Lock()
 	type goInfo struct {
-		pid          uint32
-		serviceName  string
-		containerID  string
-		mbucketsAddr uint64
-		prev         goHeapPrevState
+		pid         uint32
+		serviceName string
+		containerID string
+		heapTarget  goHeapTarget
+		prev        goHeapPrevState
 	}
 	var goProcesses []goInfo
 	symCache := session.SymbolCache()
 	for pid, pi := range targetFinder.processes {
 		if pi.isGo {
 			goProcesses = append(goProcesses, goInfo{
-				pid:          pid,
-				serviceName:  pi.serviceName,
-				containerID:  pi.containerId,
-				mbucketsAddr: pi.mbucketsAddr,
-				prev:         pi.goHeapPrev,
+				pid:         pid,
+				serviceName: pi.serviceName,
+				containerID: pi.containerId,
+				heapTarget:  pi.goHeapTarget,
+				prev:        pi.goHeapPrev,
 			})
 		}
 	}
@@ -308,7 +308,7 @@ func collectGoHeapProfiles() {
 
 	r := newMemReader()
 	for _, g := range goProcesses {
-		profiles, newPrev, err := collectHeapProfile(g.pid, g.mbucketsAddr, CollectInterval, symCache, g.prev, r)
+		profiles, newPrev, err := collectHeapProfile(g.pid, g.heapTarget, CollectInterval, symCache, g.prev, r)
 		if err != nil {
 			if !common.IsNotExist(err) {
 				klog.Warningf("go heap profile pid=%d: %v", g.pid, err)
@@ -442,10 +442,10 @@ func (tf *TargetFinder) FindTarget(pid uint32) *ebpfspy.Target {
 			klog.Infof("JVM detected PID: %d, hotspot: %t, perfmap: %t", pid, pi.isJvm, pi.jvmPerfmapDumpSupported)
 		}
 		if *flags.GoHeapProfilerMode != "disabled" && !pi.flags.EbpfProfilingDisabled {
-			if addr, err := findMbucketsAddr(pid, *flags.GoHeapProfilerMode); err == nil {
+			if target, err := findGoHeapTarget(pid, *flags.GoHeapProfilerMode); err == nil {
 				pi.isGo = true
-				pi.mbucketsAddr = addr
-				klog.Infof("Go heap profiling enabled for PID: %d, mbuckets at 0x%x", pid, addr)
+				pi.goHeapTarget = target
+				klog.Infof("Go heap profiling enabled for PID: %d, mbuckets at 0x%x, memRecordCycle size %d", pid, target.mbucketsAddr, target.memRecordCycleSize)
 			}
 		}
 	}
@@ -524,7 +524,7 @@ type processInfo struct {
 	asyncProfilerErr        bool
 
 	isGo         bool
-	mbucketsAddr uint64
+	goHeapTarget goHeapTarget
 	goHeapPrev   goHeapPrevState
 }
 
