@@ -198,6 +198,88 @@ void send_event(void *ctx, struct l7_event *e, struct connection_id cid, struct 
     bpf_perf_event_output(ctx, &l7_events, BPF_F_CURRENT_CPU, e, __builtin_offsetof(struct l7_event, payload) + size);
 }
 
+struct dns_ids {
+    __s16 prev;
+    __s16 last;
+};
+
+struct {
+    __uint(type, BPF_MAP_TYPE_LRU_HASH);
+    __uint(key_size, sizeof(struct connection_id));
+    __uint(value_size, sizeof(struct dns_ids));
+    __uint(max_entries, 10240);
+} dns_ids_by_connection SEC(".maps");
+
+static inline __attribute__((__always_inline__))
+void track_dns_request(struct connection_id cid, __s16 id) {
+    struct dns_ids *p = bpf_map_lookup_elem(&dns_ids_by_connection, &cid);
+    if (!p) {
+        struct dns_ids ids = {.prev = id, .last = id};
+        bpf_map_update_elem(&dns_ids_by_connection, &cid, &ids, BPF_ANY);
+        return;
+    }
+    if (p->prev == id || p->last == id) {
+        return;
+    }
+    if (p->prev != p->last) {
+        struct l7_request_key k = {.pid = cid.pid, .fd = cid.fd, .is_tls = 0, .stream_id = p->prev};
+        bpf_map_delete_elem(&active_l7_requests, &k);
+    }
+    p->prev = p->last;
+    p->last = id;
+}
+
+static inline __attribute__((__always_inline__))
+int report_unanswered_l7_request(void *ctx, struct connection_id cid, struct connection *conn, struct l7_request *req) {
+    int zero = 0;
+    struct l7_event *e = bpf_map_lookup_elem(&l7_event_heap, &zero);
+    if (!e) {
+        return 0;
+    }
+    e->protocol = req->protocol;
+    e->status = STATUS_FAILED;
+    e->method = METHOD_UNKNOWN;
+    e->statement_id = 0;
+    e->is_inbound = 0;
+    e->duration = bpf_ktime_get_ns() - req->ns;
+    __u64 size = req->payload_size;
+    e->payload_size = size;
+    COPY_PAYLOAD(e->payload, size, req->payload);
+    send_event(ctx, e, cid, conn);
+    return 0;
+}
+
+static inline __attribute__((__always_inline__))
+void close_pending_l7_request(void *ctx, struct connection_id cid, struct connection *conn, struct l7_request_key *k) {
+    struct l7_request *req = bpf_map_lookup_elem(&active_l7_requests, k);
+    if (!req) {
+        return;
+    }
+    if (conn && !conn->is_inbound && req->protocol != PROTOCOL_UNKNOWN) {
+        report_unanswered_l7_request(ctx, cid, conn, req);
+    }
+    bpf_map_delete_elem(&active_l7_requests, k);
+}
+
+static inline __attribute__((__always_inline__))
+void close_pending_l7_requests(void *ctx, struct connection_id cid, struct connection *conn) {
+    struct l7_request_key k = {.pid = cid.pid, .fd = cid.fd, .is_tls = 0, .stream_id = -1};
+    close_pending_l7_request(ctx, cid, conn, &k);
+    k.is_tls = 1;
+    close_pending_l7_request(ctx, cid, conn, &k);
+
+    struct dns_ids *p = bpf_map_lookup_elem(&dns_ids_by_connection, &cid);
+    if (!p) {
+        return;
+    }
+    k.is_tls = 0;
+    k.stream_id = p->prev;
+    close_pending_l7_request(ctx, cid, conn, &k);
+    k.stream_id = p->last;
+    close_pending_l7_request(ctx, cid, conn, &k);
+    bpf_map_delete_elem(&dns_ids_by_connection, &cid);
+}
+
 static inline __attribute__((__always_inline__))
 __u64 read_iovec(char *iovec, __u64 iovlen, __u64 ret, char *buf, __u64 *total_size) {
     struct iovec iov = {};
@@ -429,6 +511,7 @@ int handle_request(void *ctx, struct connection_id cid, struct connection *conn,
         req->protocol = PROTOCOL_DUBBO2;
     } else if (is_dns_request(payload, size, &k.stream_id)) {
         req->protocol = PROTOCOL_DNS;
+        track_dns_request(cid, k.stream_id);
     } else if (is_foundationdb_request(payload, size)) {
         req->protocol = PROTOCOL_FOUNDATIONDB;
     }
@@ -632,10 +715,10 @@ int handle_response(void *ctx, struct connection_id cid, struct connection *conn
             }
             e->protocol = PROTOCOL_DNS;
             e->duration = bpf_ktime_get_ns() - req->ns;
+            bpf_map_delete_elem(&active_l7_requests, &k);
             e->payload_size = ret;
             COPY_PAYLOAD(e->payload, ret, payload);
             send_event(ctx, e, cid, conn);
-            bpf_map_delete_elem(&active_l7_requests, &k);
             return 0;
         } else if (is_cassandra_response(payload, ret, &k.stream_id, &e->status)) {
             req = bpf_map_lookup_elem(&active_l7_requests, &k);
