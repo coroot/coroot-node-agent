@@ -77,7 +77,10 @@ struct connection {
     __u64 bytes_sent;
     __u64 bytes_received;
     __u8 is_inbound;
-    __u8 pad[7];
+    __u8 pad;
+    __s16 dns_prev;
+    __s16 dns_last;
+    __u8 pad2[2];
 };
 
 struct {
@@ -368,6 +371,11 @@ void delete_pending_l7_requests(struct connection_id cid) {
     bpf_map_delete_elem(&active_l7_requests, &k);
 }
 
+#if __KERNEL_FROM >= 416
+static inline __attribute__((__always_inline__))
+void close_pending_l7_requests(void *ctx, struct connection_id cid, struct connection *conn);
+#endif
+
 SEC("tracepoint/syscalls/sys_enter_close")
 int sys_enter_close(void *ctx) {
     struct trace_event_raw_args_with_fd__stub args = {};
@@ -379,6 +387,9 @@ int sys_enter_close(void *ctx) {
     cid.pid = id >> 32;
     cid.fd = args.fd;
     struct connection *conn = bpf_map_lookup_elem(&active_connections, &cid);
+#if __KERNEL_FROM >= 416
+    close_pending_l7_requests(ctx, cid, conn);
+#endif
     if (conn) {
         struct tcp_event e = {};
         e.type = EVENT_TYPE_CONNECTION_CLOSE;
