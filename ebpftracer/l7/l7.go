@@ -153,6 +153,8 @@ func (s Status) DNS() string {
 		return "not_implemented"
 	case 5:
 		return "refused"
+	case StatusFailed:
+		return "timeout"
 	}
 	return ""
 }
@@ -162,6 +164,9 @@ func (s Status) Zookeeper() string {
 		return "failed"
 	}
 	if s == -123 { //ZK_ERR_RECONFIG_DISABLED
+		return "failed"
+	}
+	if s == StatusFailed {
 		return "failed"
 	}
 	return "ok"
