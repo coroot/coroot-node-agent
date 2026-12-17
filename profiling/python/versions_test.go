@@ -27,6 +27,8 @@ func TestGlibcVersions(t *testing.T) {
 		{"../testdata/glibc-arm64/glibc-2.30/libc.so.6", Version{2, 30, 0}},
 		{"../testdata/glibc-arm64/glibc-2.33/libc.so.6", Version{2, 33, 0}},
 		{"../testdata/glibc-arm64/glibc-2.38/libc.so.6", Version{2, 38, 0}},
+		{"../testdata/glibc-arm64/glibc-2.39/libc.so.6", Version{2, 39, 0}},
+		{"../testdata/glibc-arm64/glibc-2.41/libc.so.6", Version{2, 41, 0}},
 		{"../testdata/glibc-x64/glibc-2.31/libc.so.6", Version{2, 31, 0}},
 		{"../testdata/glibc-x64/glibc-2.36/libc.so.6", Version{2, 36, 0}},
 		{"../testdata/glibc-x64/glibc-2.29/libc.so.6", Version{2, 29, 0}},
@@ -39,6 +41,8 @@ func TestGlibcVersions(t *testing.T) {
 		{"../testdata/glibc-x64/glibc-2.30/libc.so.6", Version{2, 30, 0}},
 		{"../testdata/glibc-x64/glibc-2.33/libc.so.6", Version{2, 33, 0}},
 		{"../testdata/glibc-x64/glibc-2.38/libc.so.6", Version{2, 38, 0}},
+		{"../testdata/glibc-x64/glibc-2.39/libc.so.6", Version{2, 39, 0}},
+		{"../testdata/glibc-x64/glibc-2.41/libc.so.6", Version{2, 41, 0}},
 	}
 	for _, testdatum := range testdata {
 		version, err := GetGlibcVersionFromFile(testdatum.path)
