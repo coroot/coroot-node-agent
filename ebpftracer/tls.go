@@ -69,24 +69,35 @@ func (t *Tracer) attachUprobes(exePath string, ef *ELFFile, specs []uprobeSpec, 
 			closeLinks()
 			return nil
 		}
+		var specLinks []link.Link
 		if s.uprobe != "" {
 			l, err := sym.AttachUprobe(exe, t.uprobes[s.uprobe], 0)
 			if err != nil {
+				if s.optional {
+					continue
+				}
 				log("failed to attach uprobe "+s.uprobe, err)
 				closeLinks()
 				return nil
 			}
-			links = append(links, l)
+			specLinks = append(specLinks, l)
 		}
 		if s.uretprobe != "" {
 			ls, err := sym.AttachUretprobes(exe, t.uprobes[s.uretprobe], 0)
-			links = append(links, ls...)
+			specLinks = append(specLinks, ls...)
 			if err != nil {
+				for _, l := range specLinks {
+					l.Close()
+				}
+				if s.optional {
+					continue
+				}
 				log("failed to attach uretprobe "+s.uretprobe, err)
 				closeLinks()
 				return nil
 			}
 		}
+		links = append(links, specLinks...)
 	}
 	return links
 }
@@ -113,8 +124,7 @@ func (t *Tracer) AttachOpenSslUprobes(pid uint32) *UprobeKey {
 			{symbol: "SSL_read", uprobe: "openssl_SSL_read_enter"},
 			{symbol: "SSL_read", uretprobe: "openssl_SSL_read_exit"},
 			{symbol: "SSL_write_ex", uprobe: "openssl_SSL_write_enter", optional: true},
-			{symbol: "SSL_read_ex", uprobe: "openssl_SSL_read_ex_enter", optional: true},
-			{symbol: "SSL_read_ex", uretprobe: "openssl_SSL_read_exit", optional: true},
+			{symbol: "SSL_read_ex", uprobe: "openssl_SSL_read_ex_enter", uretprobe: "openssl_SSL_read_exit", optional: true},
 		}, log)
 		if len(links) > 0 {
 			log("libssl uprobes attached (global)", nil)
