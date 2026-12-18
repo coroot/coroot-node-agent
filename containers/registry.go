@@ -168,6 +168,7 @@ func NewRegistry(reg prometheus.Registerer, processInfoCh chan<- ProcessInfo, pr
 
 func (r *Registry) Describe(ch chan<- *prometheus.Desc) {
 	ch <- metrics.Ip2Fqdn
+	ch <- metrics.NodeLogMessages
 }
 
 func (r *Registry) Collect(ch chan<- prometheus.Metric) {
@@ -176,6 +177,13 @@ func (r *Registry) Collect(ch chan<- prometheus.Metric) {
 	for ip, domain := range r.ip2fqdn {
 		if domain.SpecifyIP {
 			ch <- metrics.Gauge(metrics.Ip2Fqdn, 1, ip.String(), domain.FQDN)
+		}
+	}
+	if journaldReader != nil {
+		for source, counters := range journaldReader.NodeLogCounters() {
+			for _, c := range counters {
+				ch <- metrics.Counter(metrics.NodeLogMessages, float64(c.Messages), source, c.Level.String(), c.Hash, common.TruncateUtf8(c.Sample, *flags.MaxLabelLength))
+			}
 		}
 	}
 }

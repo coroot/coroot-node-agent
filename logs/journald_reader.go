@@ -20,6 +20,7 @@ const (
 type JournaldReader struct {
 	journal     *sdjournal.Journal
 	subscribers map[string]chan<- logparser.LogEntry
+	node        nodeLogs
 	until       chan time.Time
 	lock        sync.Mutex
 }
@@ -28,6 +29,7 @@ func NewJournaldReader(journalPaths ...string) (*JournaldReader, error) {
 	r := &JournaldReader{
 		until:       make(chan time.Time),
 		subscribers: map[string]chan<- logparser.LogEntry{},
+		node:        nodeLogs{pipelines: map[string]*nodeLogPipeline{}},
 	}
 	var err error
 	for _, journalPath := range journalPaths {
@@ -85,7 +87,10 @@ func (r *JournaldReader) follow() {
 		le := logparser.LogEntry{
 			Timestamp: time.UnixMicro(int64(e.RealtimeTimestamp)),
 			Content:   msg,
-			Level:     logparser.LevelByPriority(e.Fields[sdjournal.SD_JOURNAL_FIELD_PRIORITY]),
+			Level:     entryLevel(e.Fields),
+		}
+		if source := nodeLogSource(e.Fields); source != "" {
+			r.node.send(source, le)
 		}
 		r.lock.Lock()
 		ch, ok := r.subscribers[e.Fields[sdjournal.SD_JOURNAL_FIELD_SYSTEMD_UNIT]]
@@ -95,6 +100,14 @@ func (r *JournaldReader) follow() {
 		}
 		ch <- le
 	}
+}
+
+func entryLevel(fields map[string]string) logparser.Level {
+	priority := fields[sdjournal.SD_JOURNAL_FIELD_PRIORITY]
+	if fields[sdjournal.SD_JOURNAL_FIELD_TRANSPORT] == "stdout" && priority == "6" {
+		return logparser.LevelUnknown
+	}
+	return logparser.LevelByPriority(priority)
 }
 
 func (r *JournaldReader) Subscribe(unit string, ch chan<- logparser.LogEntry) error {
@@ -115,6 +128,10 @@ func (r *JournaldReader) Unsubscribe(unit string) {
 		return
 	}
 	delete(r.subscribers, unit)
+}
+
+func (r *JournaldReader) NodeLogCounters() map[string][]logparser.LogCounter {
+	return r.node.counters()
 }
 
 func (r *JournaldReader) Close() {

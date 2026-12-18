@@ -101,6 +101,8 @@ var (
 	NodeNetTxPackets   = metric("node_net_transmitted_packets_total", "The total number of packets transmitted", "interface")
 	NodeNetInterfaceUp = metric("node_net_interface_up", "Status of the interface (0:down, 1:up)", "interface")
 	NodeNetInterfaceIP = metric("node_net_interface_ip", "IP address assigned to the interface", "interface", "ip")
+
+	NodeLogMessages = metric("node_log_messages_total", "Number of kernel, kubelet and container runtime messages grouped by the automatically extracted repeated pattern", "source", "level", "pattern_hash", "sample")
 )
 
 func metric(name, help string, labels ...string) *prometheus.Desc {

@@ -140,7 +140,11 @@ func OtelLogEmitter(containerId, source string) logparser.OnMsgCallbackF {
 		return nil
 	}
 	attrs := append([]attribute.KeyValue{semconv.ContainerID(containerId)}, resourceAttrs...)
-	provider, err := exporter.NewLoggerProvider(common.ContainerIdToOtelServiceName(containerId), attrs...)
+	return otelLogEmitter(common.ContainerIdToOtelServiceName(containerId), source, attrs)
+}
+
+func otelLogEmitter(serviceName, source string, attrs []attribute.KeyValue) logparser.OnMsgCallbackF {
+	provider, err := exporter.NewLoggerProvider(serviceName, attrs...)
 	if err != nil {
 		klog.Warningln(err)
 		return nil
