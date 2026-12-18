@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"math"
 	"net"
+	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -302,10 +303,31 @@ func parseFields(fields []nettrace.MetadataField, parser nettrace.Parser, metric
 	return nil
 }
 
+// dotNetAppHost returns the application name if exe is a .NET apphost: `dotnet publish` places the
+// apphost next to <name>.dll and <name>.runtimeconfig.json, both for framework-dependent and
+// self-contained apps. rootfs is the root of the process's mount namespace.
+func dotNetAppHost(rootfs, exe string) string {
+	name := filepath.Base(exe)
+	dir := filepath.Join(rootfs, filepath.Dir(exe))
+	for _, f := range []string{name + ".dll", name + ".runtimeconfig.json"} {
+		if _, err := os.Stat(filepath.Join(dir, f)); err != nil {
+			return ""
+		}
+	}
+	return name
+}
+
 func dotNetApp(cmdline []byte, pid uint32) (string, error) {
 	if parts := bytes.Split(cmdline, []byte{0}); len(parts) >= 2 { // dotnet Accounting.dll
 		if bytes.HasSuffix(parts[0], []byte("dotnet")) && bytes.HasSuffix(parts[1], []byte(".dll")) {
 			return strings.TrimSuffix(string(parts[1]), ".dll"), nil
+		}
+	}
+	// Since .NET 10 the apphost has no $ORIGIN/netcoredeps RUNPATH (dotnet/runtime#114512),
+	// so it is recognised by the files published next to it.
+	if exe, err := os.Readlink(proc.Path(pid, "exe")); err == nil {
+		if app := dotNetAppHost(proc.Path(pid, "root"), exe); app != "" {
+			return app, nil
 		}
 	}
 	file, err := elf.Open(proc.Path(pid, "exe"))
