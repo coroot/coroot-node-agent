@@ -2,6 +2,7 @@ package symtab
 
 import (
 	"bufio"
+	"bytes"
 	"cmp"
 	"errors"
 	"fmt"
@@ -12,27 +13,76 @@ import (
 	"strings"
 )
 
+// PerfMap holds the symbols of a /tmp/perf-<pid>.map file written by a JIT runtime (Node.js, .NET).
+// Runtimes only append to this file, so Refresh parses just the lines added since the previous call.
 type PerfMap struct {
-	symbols []Symbol
+	path    string
+	stat    Stat
+	offset  int64    // size of the complete lines parsed so far
+	all     []Symbol // every parsed line, sorted by start and generation
+	symbols []Symbol // all without overlaps
 }
 
-func NewPerfMap(pid int) (*PerfMap, error) {
-	nsPid := getNsPid(pid)
+func NewPerfMap(pid int) *PerfMap {
+	return newPerfMap(fmt.Sprintf("/proc/%d/root/tmp/perf-%d.map", pid, getNsPid(pid)))
+}
 
-	perfMapPath := fmt.Sprintf("/proc/%d/root/tmp/perf-%d.map", pid, nsPid)
-	f, err := os.Open(perfMapPath)
+func newPerfMap(path string) *PerfMap {
+	return &PerfMap{path: path}
+}
+
+func (pm *PerfMap) Refresh() error {
+	fi, err := os.Stat(pm.path)
+	if err == nil && statFromFileInfo(fi) == pm.stat && fi.Size() == pm.offset {
+		return nil
+	}
+	if err == nil {
+		err = pm.refresh()
+	}
 	if err != nil {
+		pm.reset()
 		if errors.Is(err, os.ErrNotExist) {
-			return nil, nil
+			return nil
 		}
-		return nil, err
+	}
+	return err
+}
+
+func (pm *PerfMap) refresh() error {
+	f, err := os.Open(pm.path)
+	if err != nil {
+		return err
 	}
 	defer f.Close()
-	pm := &PerfMap{}
-	if pm.symbols, err = parsePerfMap(f); err != nil {
-		return nil, err
+	fi, err := f.Stat()
+	if err != nil {
+		return err
 	}
-	return pm, nil
+	if stat := statFromFileInfo(fi); stat != pm.stat || fi.Size() < pm.offset {
+		pm.reset()
+		pm.stat = stat
+	}
+	if fi.Size() == pm.offset {
+		return nil
+	}
+	if _, err = f.Seek(pm.offset, io.SeekStart); err != nil {
+		return err
+	}
+	syms, n, err := parsePerfMap(f, len(pm.all))
+	if err != nil {
+		return err
+	}
+	pm.offset += n
+	if len(syms) == 0 {
+		return nil
+	}
+	pm.all = mergeSymbols(pm.all, syms)
+	pm.symbols = removeOverlaps(append(pm.symbols[:0], pm.all...))
+	return nil
+}
+
+func (pm *PerfMap) reset() {
+	*pm = PerfMap{path: pm.path}
 }
 
 func (pm *PerfMap) Resolve(pc uint64) Symbol {
@@ -51,40 +101,71 @@ func (pm *PerfMap) Resolve(pc uint64) Symbol {
 	return Symbol{}
 }
 
-func parsePerfMap(reader io.Reader) ([]Symbol, error) {
+// parsePerfMap parses complete lines only, as the runtime may still be writing the last one.
+// It returns the symbols sorted by start, numbering their generations from the given one,
+// and the number of bytes parsed.
+func parsePerfMap(reader io.Reader, generation int) ([]Symbol, int64, error) {
 	var (
 		syms []Symbol
+		n    int64
 		err  error
 	)
 	scanner := bufio.NewScanner(reader)
-	for i := 0; scanner.Scan(); i++ {
+	scanner.Split(scanCompleteLines)
+	for ; scanner.Scan(); generation++ {
 		line := scanner.Text()
-		items := strings.SplitN(line, " ", 3)
-		if len(items) != 3 {
-			return nil, fmt.Errorf("invalid line (does not contain 3 parts): %s", line)
+		n += int64(len(line)) + 1
+		start, rest, ok := strings.Cut(line, " ")
+		size, name, ok2 := strings.Cut(rest, " ")
+		if !ok || !ok2 {
+			return nil, 0, fmt.Errorf("invalid line (does not contain 3 parts): %s", line)
 		}
 		s := Symbol{
-			Name:       items[2],
-			generation: i,
+			Name:       name,
+			generation: generation,
 		}
-		s.Start, err = strconv.ParseUint(strings.TrimPrefix(items[0], "0x"), 16, 64)
+		s.Start, err = strconv.ParseUint(strings.TrimPrefix(start, "0x"), 16, 64)
 		if err != nil {
-			return nil, err
+			return nil, 0, err
 		}
-		s.size, err = strconv.ParseUint(strings.TrimPrefix(items[1], "0x"), 16, 64)
+		s.size, err = strconv.ParseUint(strings.TrimPrefix(size, "0x"), 16, 64)
 		if err != nil {
-			return nil, err
+			return nil, 0, err
 		}
 		syms = append(syms, s)
 	}
 	if err := scanner.Err(); err != nil {
-		return nil, err
+		return nil, 0, err
 	}
-	slices.SortFunc(syms, func(a, b Symbol) int {
-		return cmp.Compare(a.Start, b.Start)
-	})
-	syms = removeOverlaps(syms)
-	return syms, nil
+	slices.SortFunc(syms, compareSymbols)
+	return syms, n, nil
+}
+
+func scanCompleteLines(data []byte, _ bool) (int, []byte, error) {
+	if i := bytes.IndexByte(data, '\n'); i >= 0 {
+		return i + 1, data[:i], nil
+	}
+	return 0, nil, nil
+}
+
+func compareSymbols(a, b Symbol) int {
+	return cmp.Or(cmp.Compare(a.Start, b.Start), cmp.Compare(a.generation, b.generation))
+}
+
+// mergeSymbols merges two sorted slices in place of dst.
+func mergeSymbols(dst, src []Symbol) []Symbol {
+	i, j := len(dst)-1, len(src)-1
+	dst = slices.Grow(dst, len(src))[:len(dst)+len(src)]
+	for k := len(dst) - 1; j >= 0; k-- {
+		if i >= 0 && compareSymbols(dst[i], src[j]) > 0 {
+			dst[k] = dst[i]
+			i--
+		} else {
+			dst[k] = src[j]
+			j--
+		}
+	}
+	return dst
 }
 
 // Node.js appends new symbols to the perf map file, and their addresses can overlap earlier ones.
@@ -94,38 +175,24 @@ func removeOverlaps(syms []Symbol) []Symbol {
 		return nil
 	}
 
-	var (
-		lastValid = 0
-		toRemove  = make(map[int]struct{})
-	)
-
+	// syms[:last+1] are the symbols kept so far, compacted in-place
+	last := 0
 	for i := 1; i < len(syms); i++ {
-		prev := syms[lastValid]
-		curr := syms[i]
+		prev := &syms[last]
+		curr := &syms[i]
 
 		if prev.Start+prev.size > curr.Start {
 			// Overlap detected
-			if prev.generation > curr.generation {
-				toRemove[i] = struct{}{}
-			} else {
-				toRemove[lastValid] = struct{}{}
-				lastValid = i
+			if prev.generation <= curr.generation {
+				*prev = *curr
 			}
 		} else {
-			lastValid = i
+			last++
+			syms[last] = *curr
 		}
 	}
 
-	// Compact the slice in-place
-	write := 0
-	for i := range syms {
-		if _, skip := toRemove[i]; !skip {
-			syms[write] = syms[i]
-			write++
-		}
-	}
-
-	return syms[:write]
+	return syms[:last+1]
 }
 
 func getNsPid(pid int) int {
