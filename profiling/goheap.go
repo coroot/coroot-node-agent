@@ -1,9 +1,13 @@
 package profiling
 
 import (
+	"debug/buildinfo"
 	"encoding/binary"
 	"fmt"
+	"io"
 	"os"
+	"regexp"
+	"strconv"
 	"time"
 
 	"github.com/coroot/coroot-node-agent/ebpftracer"
@@ -19,19 +23,49 @@ const (
 	profileTypeInuseObjects = "go_runtime:heap_inuse_objects:count"
 	profileTypeInuseSpace   = "go_runtime:heap_inuse_space:bytes"
 
-	bucketHeaderSize   = 48 // 6 * 8 bytes (sys.NotInHeap is zero-sized)
-	memRecordCycleSize = 32 // 4 * 8 bytes
-	memProfileType     = 1
-	maxBuckets         = 100000
-	maxStackDepth      = 1024 // matches runtime.maxProfStackDepth; actual depth controlled by debug.profstackdepth (default 128)
+	bucketHeaderSize = 48 // 6 * 8 bytes (sys.NotInHeap is zero-sized)
+	// runtime.memRecordCycle is {allocs, frees, alloc_bytes, free_bytes} up to Go 1.26
+	// and {allocs, frees} since Go 1.27, where bytes are derived from bucket.size.
+	memRecordCycleSizeLegacy = 32
+	memRecordCycleSizeGo127  = 16
+	memProfileType           = 1
+	maxBuckets               = 100000
+	maxStackDepth            = 1024 // matches runtime.maxProfStackDepth; actual depth controlled by debug.profstackdepth (default 128)
 )
+
+type goHeapTarget struct {
+	mbucketsAddr       uint64
+	memRecordCycleSize uint64
+}
+
+var goMinorVersionRe = regexp.MustCompile(`go1\.(\d+)`)
+
+func memRecordCycleSizeFor(goVersion string) (uint64, error) {
+	m := goMinorVersionRe.FindStringSubmatch(goVersion)
+	if m == nil {
+		return 0, fmt.Errorf("unsupported Go version %q", goVersion)
+	}
+	minor, err := strconv.Atoi(m[1])
+	if err != nil {
+		return 0, fmt.Errorf("unsupported Go version %q", goVersion)
+	}
+	if minor >= 27 {
+		return memRecordCycleSizeGo127, nil
+	}
+	return memRecordCycleSizeLegacy, nil
+}
 
 type goHeapProfile struct {
 	Type string
 	Prof *profile.Profile
 }
 
-type goHeapPrevState map[uint64]prevValues
+// goHeapPrevState holds the cumulative alloc counters of the last successful collection.
+// A failed collection keeps it, so the next alloc deltas span the time since collectedAt.
+type goHeapPrevState struct {
+	collectedAt time.Time
+	values      map[uint64]prevValues
+}
 
 type prevValues struct {
 	allocObjects int64
@@ -48,29 +82,39 @@ type sampleAcc struct {
 
 const defaultMemProfileRate = 512 * 1024
 
-func findMbucketsAddr(pid uint32, mode string) (uint64, error) {
+func findGoHeapTarget(pid uint32, mode string) (goHeapTarget, error) {
 	exePath := proc.Path(pid, "exe")
 	f, err := ebpftracer.OpenELFFile(exePath)
 	if err != nil {
-		return 0, fmt.Errorf("open ELF: %w", err)
+		return goHeapTarget{}, fmt.Errorf("open ELF: %w", err)
 	}
 	defer f.Close()
 
 	if !f.IsGoBinary() {
-		return 0, fmt.Errorf("not a Go binary")
+		return goHeapTarget{}, fmt.Errorf("not a Go binary")
+	}
+
+	bi, err := buildinfo.ReadFile(exePath)
+	if err != nil {
+		return goHeapTarget{}, fmt.Errorf("read Go build info: %w", err)
+	}
+	cycleSize, err := memRecordCycleSizeFor(bi.GoVersion)
+	if err != nil {
+		return goHeapTarget{}, err
 	}
 
 	mbucketsAddr, err := f.FindSymbolValue("runtime.mbuckets")
 	if err != nil {
-		return 0, err
+		return goHeapTarget{}, err
 	}
 	if mbucketsAddr == 0 {
-		return 0, fmt.Errorf("runtime.mbuckets has zero address")
+		return goHeapTarget{}, fmt.Errorf("runtime.mbuckets has zero address")
 	}
+	target := goHeapTarget{mbucketsAddr: mbucketsAddr, memRecordCycleSize: cycleSize}
 
 	rateAddr, err := f.FindSymbolValue("runtime.MemProfileRate")
 	if err != nil {
-		return mbucketsAddr, nil
+		return target, nil
 	}
 
 	openFlags := os.O_RDONLY
@@ -80,32 +124,32 @@ func findMbucketsAddr(pid uint32, mode string) (uint64, error) {
 	memPath := proc.Path(pid, "mem")
 	mem, err := os.OpenFile(memPath, openFlags, 0)
 	if err != nil {
-		return mbucketsAddr, nil
+		return target, nil
 	}
 	defer mem.Close()
 
 	rate, err := readUint64(mem, rateAddr)
 	if err != nil {
-		return mbucketsAddr, nil
+		return target, nil
 	}
 	if rate != 0 {
-		klog.Infof("pid=%d: memory profiling already enabled (MemProfileRate=%d)", pid, rate)
-		return mbucketsAddr, nil
+		klog.Infof("pid=%d: memory profiling already enabled (MemProfileRate=%d, %s)", pid, rate, bi.GoVersion)
+		return target, nil
 	}
 
 	if mode != "force" {
 		klog.Infof("pid=%d: memory profiling is disabled, skipping (use --go-heap-profiler=force to enable)", pid)
-		return 0, fmt.Errorf("memory profiling disabled")
+		return goHeapTarget{}, fmt.Errorf("memory profiling disabled")
 	}
 
 	buf := make([]byte, 8)
 	binary.LittleEndian.PutUint64(buf, defaultMemProfileRate)
 	if _, err := mem.WriteAt(buf, int64(rateAddr)); err != nil {
 		klog.Warningf("pid=%d: failed to enable memory profiling: %v", pid, err)
-		return mbucketsAddr, nil
+		return target, nil
 	}
 	klog.Infof("pid=%d: memory profiling was disabled, enabled by agent (MemProfileRate=%d)", pid, defaultMemProfileRate)
-	return mbucketsAddr, nil
+	return target, nil
 }
 
 type memRecordCycle struct {
@@ -122,30 +166,13 @@ type bucketData struct {
 	active memRecordCycle
 }
 
-func collectHeapProfile(pid uint32, mbucketsAddr uint64, duration time.Duration, symCache *symtab.SymbolCache, prev goHeapPrevState, r *memReader) ([]goHeapProfile, goHeapPrevState, error) {
+func collectHeapProfile(pid uint32, target goHeapTarget, interval time.Duration, symCache *symtab.SymbolCache, prev goHeapPrevState, r *memReader) ([]goHeapProfile, goHeapPrevState, error) {
 	memPath := proc.Path(pid, "mem")
 	mem, err := os.Open(memPath)
 	if err != nil {
 		return nil, prev, fmt.Errorf("open %s: %w", memPath, err)
 	}
 	defer mem.Close()
-	r.reset(mem)
-
-	head, err := readUint64(mem, mbucketsAddr)
-	if err != nil {
-		return nil, prev, fmt.Errorf("read mbuckets pointer: %w", err)
-	}
-	if head == 0 {
-		return nil, prev, nil
-	}
-
-	buckets, err := readBuckets(r, head)
-	if err != nil {
-		return nil, prev, fmt.Errorf("read buckets: %w", err)
-	}
-	if len(buckets) == 0 {
-		return nil, prev, nil
-	}
 
 	var resolver func(uint64) string
 	if symCache != nil {
@@ -155,13 +182,37 @@ func collectHeapProfile(pid uint32, mbucketsAddr uint64, duration time.Duration,
 			}
 		}
 	}
+	return collectHeapProfileFrom(mem, target, time.Now(), interval, resolver, prev, r)
+}
 
-	profiles, newPrev := buildProfiles(buckets, resolver, duration, prev)
+func collectHeapProfileFrom(mem io.ReaderAt, target goHeapTarget, now time.Time, interval time.Duration, resolver func(uint64) string, prev goHeapPrevState, r *memReader) ([]goHeapProfile, goHeapPrevState, error) {
+	r.reset(mem)
+
+	head, err := readUint64(mem, target.mbucketsAddr)
+	if err != nil {
+		return nil, prev, fmt.Errorf("read mbuckets pointer: %w", err)
+	}
+	if head == 0 {
+		return nil, prev, nil
+	}
+
+	// An incomplete bucket list would under-report the profile and, on the next collection,
+	// turn the cumulative counters of the skipped buckets into bogus deltas, so the whole
+	// collection is dropped and prev is kept.
+	buckets, err := readBuckets(r, head, target.memRecordCycleSize)
+	if err != nil {
+		return nil, prev, fmt.Errorf("read buckets: %w", err)
+	}
+	if len(buckets) == 0 {
+		return nil, prev, nil
+	}
+
+	profiles, newPrev := buildProfiles(buckets, resolver, now, interval, prev)
 	return profiles, newPrev, nil
 }
 
 type memReader struct {
-	f         *os.File
+	f         io.ReaderAt
 	buf       []byte
 	base      uint64
 	validSize int
@@ -173,7 +224,7 @@ func newMemReader() *memReader {
 	return &memReader{buf: make([]byte, memReaderChunkSize)}
 }
 
-func (r *memReader) reset(f *os.File) {
+func (r *memReader) reset(f io.ReaderAt) {
 	r.f = f
 	r.base = 0
 	r.validSize = 0
@@ -191,25 +242,32 @@ func (r *memReader) readAt(p []byte, addr uint64) error {
 	} else {
 		readAddr = 0
 	}
-	n, err := r.f.ReadAt(r.buf, int64(readAddr))
+	n, _ := r.f.ReadAt(r.buf, int64(readAddr))
 	r.base = readAddr
 	r.validSize = n
-	if addr+uint64(len(p)) > readAddr+uint64(n) {
-		if err != nil {
-			return err
-		}
-		return fmt.Errorf("short read")
+	if addr+uint64(len(p)) <= readAddr+uint64(n) {
+		copy(p, r.buf[addr-readAddr:addr-readAddr+uint64(len(p))])
+		return nil
 	}
-	copy(p, r.buf[addr-readAddr:addr-readAddr+uint64(len(p))])
-	return nil
+	// The window is not fully mapped: /proc/<pid>/mem returns EIO when it starts in an unmapped
+	// range and a short read when it crosses a hole, although the requested range itself
+	// may be mapped. Read exactly the requested range.
+	n, err := r.f.ReadAt(p, int64(addr))
+	if n == len(p) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	return io.ErrUnexpectedEOF
 }
 
-func readBuckets(r *memReader, head uint64) ([]bucketData, error) {
+func readBuckets(r *memReader, head uint64, cycleSize uint64) ([]bucketData, error) {
 	var buckets []bucketData
 	addr := head
 	seen := make(map[uint64]bool)
 	hdrBuf := make([]byte, bucketHeaderSize)
-	dataBuf := make([]byte, maxStackDepth*8+memRecordCycleSize)
+	dataBuf := make([]byte, maxStackDepth*8+cycleSize)
 
 	for addr != 0 && len(buckets) < maxBuckets {
 		if seen[addr] {
@@ -218,7 +276,7 @@ func readBuckets(r *memReader, head uint64) ([]bucketData, error) {
 		seen[addr] = true
 
 		if err := r.readAt(hdrBuf, addr); err != nil {
-			return buckets, nil
+			return nil, fmt.Errorf("bucket #%d at 0x%x: %w", len(seen), addr, err)
 		}
 		allnext := binary.LittleEndian.Uint64(hdrBuf[8:16])
 		typ := binary.LittleEndian.Uint64(hdrBuf[16:24])
@@ -230,18 +288,12 @@ func readBuckets(r *memReader, head uint64) ([]bucketData, error) {
 			continue
 		}
 
-		dataSize := nstk*8 + memRecordCycleSize
+		dataSize := nstk*8 + cycleSize
 		if err := r.readAt(dataBuf[:dataSize], addr+bucketHeaderSize); err != nil {
-			return buckets, nil
+			return nil, fmt.Errorf("bucket #%d record at 0x%x: %w", len(seen), addr, err)
 		}
 
-		rec := dataBuf[nstk*8:]
-		active := memRecordCycle{
-			Allocs:     binary.LittleEndian.Uint64(rec[0:8]),
-			Frees:      binary.LittleEndian.Uint64(rec[8:16]),
-			AllocBytes: binary.LittleEndian.Uint64(rec[16:24]),
-			FreeBytes:  binary.LittleEndian.Uint64(rec[24:32]),
-		}
+		active := parseMemRecordCycle(dataBuf[nstk*8:dataSize], size)
 
 		if active.Allocs > 0 || active.AllocBytes > 0 {
 			stk := make([]uint64, nstk)
@@ -262,7 +314,22 @@ func readBuckets(r *memReader, head uint64) ([]bucketData, error) {
 	return buckets, nil
 }
 
-func buildProfiles(buckets []bucketData, resolve func(uint64) string, duration time.Duration, prev goHeapPrevState) ([]goHeapProfile, goHeapPrevState) {
+func parseMemRecordCycle(rec []byte, size uint64) memRecordCycle {
+	c := memRecordCycle{
+		Allocs: binary.LittleEndian.Uint64(rec[0:8]),
+		Frees:  binary.LittleEndian.Uint64(rec[8:16]),
+	}
+	if len(rec) >= memRecordCycleSizeLegacy {
+		c.AllocBytes = binary.LittleEndian.Uint64(rec[16:24])
+		c.FreeBytes = binary.LittleEndian.Uint64(rec[24:32])
+	} else {
+		c.AllocBytes = c.Allocs * size
+		c.FreeBytes = c.Frees * size
+	}
+	return c
+}
+
+func buildProfiles(buckets []bucketData, resolve func(uint64) string, now time.Time, interval time.Duration, prev goHeapPrevState) ([]goHeapProfile, goHeapPrevState) {
 	locMap := map[uint64]*profile.Location{}
 	funcMap := map[string]*profile.Function{}
 	samples := map[uint64]*sampleAcc{}
@@ -315,15 +382,21 @@ func buildProfiles(buckets []bucketData, resolve func(uint64) string, duration t
 		s.inuseBytes += inuseBytes
 	}
 
-	hasPrev := prev != nil
-	curr := make(goHeapPrevState, len(samples))
+	hasPrev := !prev.collectedAt.IsZero()
+	duration := interval
+	if hasPrev {
+		if elapsed := now.Sub(prev.collectedAt); elapsed > 0 {
+			duration = elapsed
+		}
+	}
+	curr := goHeapPrevState{collectedAt: now, values: make(map[uint64]prevValues, len(samples))}
 	for key, s := range samples {
-		curr[key] = prevValues{
+		curr.values[key] = prevValues{
 			allocObjects: s.allocObjects,
 			allocBytes:   s.allocBytes,
 		}
 		if hasPrev {
-			p := prev[key]
+			p := prev.values[key]
 			deltaObjects := s.allocObjects - p.allocObjects
 			deltaBytes := s.allocBytes - p.allocBytes
 			if deltaObjects < 0 {
@@ -342,23 +415,23 @@ func buildProfiles(buckets []bucketData, resolve func(uint64) string, duration t
 		allFuncs = append(allFuncs, fn)
 	}
 
-	now := time.Now().UnixNano()
+	timeNanos := now.UnixNano()
 	periodType := &profile.ValueType{Type: "space", Unit: "bytes"}
 	var result []goHeapProfile
 
 	if hasPrev {
 		result = append(result,
-			emitProfile(profileTypeAllocObjects, "count", periodType, allFuncs, samples, now, duration,
+			emitProfile(profileTypeAllocObjects, "count", periodType, allFuncs, samples, timeNanos, duration,
 				func(s *sampleAcc) int64 { return s.allocObjects }),
-			emitProfile(profileTypeAllocSpace, "bytes", periodType, allFuncs, samples, now, duration,
+			emitProfile(profileTypeAllocSpace, "bytes", periodType, allFuncs, samples, timeNanos, duration,
 				func(s *sampleAcc) int64 { return s.allocBytes }),
 		)
 	}
 
 	result = append(result,
-		emitProfile(profileTypeInuseObjects, "count", periodType, allFuncs, samples, now, duration,
+		emitProfile(profileTypeInuseObjects, "count", periodType, allFuncs, samples, timeNanos, duration,
 			func(s *sampleAcc) int64 { return s.inuseObjects }),
-		emitProfile(profileTypeInuseSpace, "bytes", periodType, allFuncs, samples, now, duration,
+		emitProfile(profileTypeInuseSpace, "bytes", periodType, allFuncs, samples, timeNanos, duration,
 			func(s *sampleAcc) int64 { return s.inuseBytes }),
 	)
 
@@ -398,7 +471,7 @@ func emitProfile(typeName, unit string, periodType *profile.ValueType,
 	return goHeapProfile{Type: typeName, Prof: prof}
 }
 
-func readUint64(f *os.File, addr uint64) (uint64, error) {
+func readUint64(f io.ReaderAt, addr uint64) (uint64, error) {
 	buf := make([]byte, 8)
 	if _, err := f.ReadAt(buf, int64(addr)); err != nil {
 		return 0, err
