@@ -45,8 +45,8 @@ func (n *nodeLogs) send(source string, e logparser.LogEntry) {
 	p := n.pipelines[source]
 	if p == nil {
 		var onMsg logparser.OnMsgCallbackF
-		if source == kernelLogSource && exporter != nil {
-			onMsg = otelLogEmitter("/kernel", "journald", resourceAttrs)
+		if exporter != nil {
+			onMsg = otelLogEmitter("/node", source, resourceAttrs)
 		}
 		ch := make(chan logparser.LogEntry)
 		p = &nodeLogPipeline{
