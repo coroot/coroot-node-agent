@@ -57,8 +57,10 @@ func (p *ProcTable) Refresh() {
 		klog.Warningf("pid=%d: %v", p.options.Pid, p.err)
 	}
 
-	p.perfMap, err = NewPerfMap(p.options.Pid)
-	if err != nil {
+	if p.perfMap == nil {
+		p.perfMap = NewPerfMap(p.options.Pid)
+	}
+	if err = p.perfMap.Refresh(); err != nil {
 		klog.Warningf("pid=%d: failed to read perf map file: %v", p.options.Pid, err)
 		p.err = err
 	}
