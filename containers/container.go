@@ -142,8 +142,10 @@ type Container struct {
 	jvmProfilingStats *JvmProfilingStats
 	goProfilingStats  *GoProfilingStats
 
-	mounts     map[string]proc.MountInfo
-	seenMounts map[uint64]struct{}
+	mounts map[string]proc.MountInfo
+	// seenMounts maps a kernel vfsmount address from file-open events to its
+	// mount ID, so onFileOpen skips the /proc reads for mounts it has handled.
+	seenMounts map[uint64]string
 
 	logParsers map[string]*logs.Pipeline
 
@@ -196,7 +198,7 @@ func NewContainer(id ContainerID, cg *cgroup.Cgroup, md *ContainerMetadata, pid 
 		gpuStats: map[string]*GpuUsage{},
 
 		mounts:     map[string]proc.MountInfo{},
-		seenMounts: map[uint64]struct{}{},
+		seenMounts: map[uint64]string{},
 
 		logParsers: map[string]*logs.Pipeline{},
 
@@ -554,7 +556,7 @@ func (c *Container) onFileOpen(pid uint32, fd uint64, mnt uint64, log bool) {
 		}
 		c.lock.Lock()
 		if mnt > 0 {
-			c.seenMounts[mnt] = struct{}{}
+			c.seenMounts[mnt] = mntId
 		}
 		_, ok := c.mounts[mntId]
 		c.lock.Unlock()
@@ -1088,21 +1090,7 @@ func (c *Container) getMounts() map[string]map[string]*proc.FSStat {
 	if len(c.mounts) == 0 {
 		return nil
 	}
-	var current map[string]proc.MountInfo
-	for pid := range c.processes {
-		if current = proc.GetMountInfo(pid); current != nil {
-			break
-		}
-	}
-	if len(current) > 0 {
-		for mntId := range c.mounts {
-			if mi, ok := current[mntId]; ok {
-				c.mounts[mntId] = mi
-			} else {
-				delete(c.mounts, mntId)
-			}
-		}
-	}
+	c.refreshMounts()
 	res := map[string]map[string]*proc.FSStat{}
 	for _, mi := range c.mounts {
 		var stat *proc.FSStat
@@ -1122,6 +1110,53 @@ func (c *Container) getMounts() map[string]map[string]*proc.FSStat {
 		res[mi.MajorMinor][mi.MountPoint] = stat
 	}
 	return res
+}
+
+// getMountInfo reads a process's mountinfo. Tests replace it.
+var getMountInfo = proc.GetMountInfo
+
+// refreshMounts updates c.mounts from the container's mountinfo. A mount is
+// dropped only when no process that has a readable mountinfo still has it.
+// One process can miss a mount another has (a different mount namespace, or
+// a process that is exiting), so it reads the processes' mountinfo until it
+// has found every mount, which is usually the first one. A dropped mount is
+// also removed from seenMounts, so the next file open on it adds it again.
+func (c *Container) refreshMounts() {
+	found := make(map[string]proc.MountInfo, len(c.mounts))
+	read := false
+	for pid := range c.processes {
+		current := getMountInfo(pid)
+		if len(current) == 0 {
+			continue
+		}
+		read = true
+		for mntId := range c.mounts {
+			if _, ok := found[mntId]; ok {
+				continue
+			}
+			if mi, ok := current[mntId]; ok {
+				found[mntId] = mi
+			}
+		}
+		if len(found) == len(c.mounts) {
+			break
+		}
+	}
+	if !read {
+		return
+	}
+	for mntId := range c.mounts {
+		if mi, ok := found[mntId]; ok {
+			c.mounts[mntId] = mi
+		} else {
+			delete(c.mounts, mntId)
+		}
+	}
+	for mnt, mntId := range c.seenMounts {
+		if _, ok := c.mounts[mntId]; !ok {
+			delete(c.seenMounts, mnt)
+		}
+	}
 }
 
 func (c *Container) getListens() map[netaddr.IPPort]int {
