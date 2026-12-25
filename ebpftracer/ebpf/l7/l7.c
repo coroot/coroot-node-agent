@@ -109,6 +109,139 @@ struct ssl_args {
     __u8 is_read;
 };
 
+#define TLS_RECORD_HDR_LEN 5
+#define TLS_PREFIX_MIN 21
+#define TLS_PREFIX_MAX 32
+#define TLS_PREFIX_MAX_AGE_NS 1000000000ULL
+
+struct ssl_ptr_key {
+    __u64 ptr;
+    __u32 pid;
+    __u32 pad;
+};
+
+struct ssl_conn {
+    __u64 fd;
+    __u64 timestamp;
+};
+
+struct tls_prefix_key {
+    __u64 words[4];
+    __u32 pid;
+    __u8 len;
+    __u8 pad[3];
+};
+
+struct tls_prefix_val {
+    __u64 ssl;
+    __u64 ts_ns;
+};
+
+struct {
+    __uint(type, BPF_MAP_TYPE_LRU_HASH);
+    __uint(key_size, sizeof(struct ssl_ptr_key));
+    __uint(value_size, sizeof(__u64));
+    __uint(max_entries, 32768);
+} bio_to_ssl SEC(".maps");
+
+struct {
+    __uint(type, BPF_MAP_TYPE_LRU_HASH);
+    __uint(key_size, sizeof(struct ssl_ptr_key));
+    __uint(value_size, sizeof(__u64));
+    __uint(max_entries, 32768);
+} ssl_to_wbio SEC(".maps");
+
+struct {
+    __uint(type, BPF_MAP_TYPE_LRU_HASH);
+    __uint(key_size, sizeof(struct tls_prefix_key));
+    __uint(value_size, sizeof(struct tls_prefix_val));
+    __uint(max_entries, 8192);
+} tls_prefix_to_ssl SEC(".maps");
+
+struct {
+    __uint(type, BPF_MAP_TYPE_LRU_HASH);
+    __uint(key_size, sizeof(struct ssl_ptr_key));
+    __uint(value_size, sizeof(struct ssl_conn));
+    __uint(max_entries, 32768);
+} ssl_to_fd SEC(".maps");
+
+static __always_inline int make_tls_prefix_key(struct tls_prefix_key *key, __u32 pid, const char *buf, __u64 copied, __u64 avail) {
+    if (copied < TLS_PREFIX_MIN || avail < TLS_PREFIX_MIN) {
+        return 0;
+    }
+    __u64 w[4] = {};
+    if (bpf_probe_read(w, sizeof(w), buf)) {
+        if (bpf_probe_read(w, TLS_PREFIX_MIN, buf)) {
+            return 0;
+        }
+        copied = TLS_PREFIX_MIN;
+    }
+    __u8 type = (__u8)w[0];
+    __u8 major = (__u8)(w[0] >> 8);
+    __u8 minor = (__u8)(w[0] >> 16);
+    if (type < 0x14 || type > 0x17 || major != 0x03 || minor > 0x04) {
+        return 0;
+    }
+    __u32 frag_len = (((__u32)((w[0] >> 24) & 0xff)) << 8) | ((__u32)((w[0] >> 32) & 0xff));
+    if (frag_len == 0) {
+        return 0;
+    }
+    __u32 rec_len = TLS_RECORD_HDR_LEN + frag_len;
+    __u32 key_len = rec_len < avail ? rec_len : (__u32)avail;
+    if (key_len > copied) {
+        key_len = (__u32)copied;
+    }
+    if (key_len < TLS_PREFIX_MIN) {
+        return 0;
+    }
+    if (key_len > TLS_PREFIX_MAX) {
+        key_len = TLS_PREFIX_MAX;
+    }
+    if (key_len <= 24) {
+        w[3] = 0;
+        if (key_len < 24) {
+            w[2] &= (~0ULL) >> ((24 - key_len) * 8);
+        }
+    } else if (key_len < 32) {
+        w[3] &= (~0ULL) >> ((32 - key_len) * 8);
+    }
+    key->words[0] = w[0];
+    key->words[1] = w[1];
+    key->words[2] = w[2];
+    key->words[3] = w[3];
+    key->pid = pid;
+    key->len = (__u8)key_len;
+    return 1;
+}
+
+static __always_inline void tls_prefix_try_bind(struct connection_id cid, struct connection *conn, const char *payload, __u64 copied, __u64 avail) {
+    if (!bpf_map_lookup_elem(&tls_bio_pids, &cid.pid)) {
+        return;
+    }
+    struct tls_prefix_key key = {};
+    if (!make_tls_prefix_key(&key, cid.pid, payload, copied, avail)) {
+        return;
+    }
+    struct tls_prefix_val *val = bpf_map_lookup_elem(&tls_prefix_to_ssl, &key);
+    if (!val) {
+        return;
+    }
+    __u64 ssl = val->ssl;
+    __u64 ts_ns = val->ts_ns;
+    bpf_map_delete_elem(&tls_prefix_to_ssl, &key);
+    if (bpf_ktime_get_ns() - ts_ns > TLS_PREFIX_MAX_AGE_NS) {
+        return;
+    }
+    struct ssl_ptr_key sk = {};
+    sk.pid = cid.pid;
+    sk.ptr = ssl;
+    struct ssl_conn sc = {};
+    sc.fd = cid.fd;
+    sc.timestamp = conn->timestamp;
+    bpf_map_update_elem(&ssl_to_fd, &sk, &sc, BPF_ANY);
+    conn->is_tls_bound = 1;
+}
+
 struct {
     __uint(type, BPF_MAP_TYPE_LRU_HASH);
     __uint(key_size, sizeof(__u64));
@@ -341,6 +474,13 @@ int trace_enter_write(void *ctx, __u64 fd, __u16 is_tls, __u8 socket_only, char 
         payload = plain_buf;
         size = plain_size;
         is_tls = 1;
+    } else if (!is_tls && socket_only != 2) {
+        if (!conn->is_tls_bound && size >= TLS_PREFIX_MIN) {
+            tls_prefix_try_bind(cid, conn, payload, size, total_size);
+        }
+        if (conn->is_tls_bound) {
+            return 0;
+        }
     }
 
     if (conn->is_inbound) {
@@ -856,7 +996,7 @@ int sys_enter_sendmmsg(struct trace_event_raw_sys_enter_rw__stub* ctx) {
             return 0;
         }
         offset += sizeof(h);
-        trace_enter_write(ctx, ctx->fd, 0, 1, (char*)h.msg_hdr.msg_iov, 0, h.msg_hdr.msg_iovlen);
+        trace_enter_write(ctx, ctx->fd, 0, 2, (char*)h.msg_hdr.msg_iov, 0, h.msg_hdr.msg_iovlen);
     }
     return 0;
 }

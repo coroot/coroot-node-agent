@@ -107,8 +107,10 @@ const (
 )
 
 type UprobeKey struct {
-	Dev uint64
-	Ino uint64
+	Dev  uint64
+	Ino  uint64
+	Kind string
+	Pid  uint32
 }
 
 type globalUprobe struct {
@@ -202,11 +204,19 @@ func (t *Tracer) firstUprobeFailure(path string) bool {
 }
 
 func (t *Tracer) AcquireGlobalUprobe(path string, attach func() []link.Link) (UprobeKey, bool) {
+	return t.acquireUprobe("", path, 0, attach)
+}
+
+func (t *Tracer) acquireGlobalUprobe(kind, path string, attach func() []link.Link) (UprobeKey, bool) {
+	return t.acquireUprobe(kind, path, 0, attach)
+}
+
+func (t *Tracer) acquireUprobe(kind, path string, pid uint32, attach func() []link.Link) (UprobeKey, bool) {
 	var stat syscall.Stat_t
 	if err := syscall.Stat(path, &stat); err != nil {
 		return UprobeKey{}, false
 	}
-	key := UprobeKey{Dev: stat.Dev, Ino: stat.Ino}
+	key := UprobeKey{Dev: stat.Dev, Ino: stat.Ino, Kind: kind, Pid: pid}
 
 	t.globalUprobesLock.Lock()
 	defer t.globalUprobesLock.Unlock()
@@ -221,6 +231,18 @@ func (t *Tracer) AcquireGlobalUprobe(path string, attach func() []link.Link) (Up
 	}
 	t.globalUprobes[key] = &globalUprobe{links: links, refcount: 1}
 	return key, true
+}
+
+func (t *Tracer) markTlsBioPid(pid uint32) {
+	if t.collection == nil {
+		return
+	}
+	m := t.collection.Maps["tls_bio_pids"]
+	if m == nil {
+		return
+	}
+	one := uint8(1)
+	_ = m.Put(pid, one)
 }
 
 func (t *Tracer) ReleaseGlobalUprobes(keys ...UprobeKey) {

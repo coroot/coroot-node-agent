@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/cilium/ebpf/link"
+	"github.com/coroot/coroot-node-agent/apptype"
 	"github.com/coroot/coroot-node-agent/common"
 	"github.com/coroot/coroot-node-agent/proc"
 	"k8s.io/klog/v2"
@@ -15,6 +16,7 @@ import (
 const (
 	goTlsWriteSymbol = "crypto/tls.(*Conn).Write"
 	goTlsReadSymbol  = "crypto/tls.(*Conn).Read"
+	nodeBioWriteSym  = "_ZN4node6crypto7NodeBIO5WriteEP6bio_stPKci"
 )
 
 var silentErrors = []string{
@@ -41,13 +43,18 @@ func uprobeLog(pid uint32, prefix string) func(string, error) {
 }
 
 type uprobeSpec struct {
-	symbol    string
-	uprobe    string
-	uretprobe string
-	optional  bool
+	symbol       string
+	uprobe       string
+	uretprobe    string
+	useUretprobe bool
+	optional     bool
 }
 
-func (t *Tracer) attachUprobes(exePath string, ef *ELFFile, specs []uprobeSpec, log func(string, error)) []link.Link {
+func useKernelUretprobe() bool {
+	return common.GetKernelVersion().GreaterOrEqual(common.NewVersion(6, 15, 0))
+}
+
+func (t *Tracer) attachUprobes(exePath string, ef *ELFFile, pid uint32, specs []uprobeSpec, log func(string, error)) []link.Link {
 	exe, err := link.OpenExecutable(exePath)
 	if err != nil {
 		log("failed to open executable", err)
@@ -70,7 +77,7 @@ func (t *Tracer) attachUprobes(exePath string, ef *ELFFile, specs []uprobeSpec, 
 			return nil
 		}
 		if s.uprobe != "" {
-			l, err := sym.AttachUprobe(exe, t.uprobes[s.uprobe], 0)
+			l, err := sym.AttachUprobe(exe, t.uprobes[s.uprobe], pid)
 			if err != nil {
 				log("failed to attach uprobe "+s.uprobe, err)
 				closeLinks()
@@ -79,7 +86,13 @@ func (t *Tracer) attachUprobes(exePath string, ef *ELFFile, specs []uprobeSpec, 
 			links = append(links, l)
 		}
 		if s.uretprobe != "" {
-			ls, err := sym.AttachUretprobes(exe, t.uprobes[s.uretprobe], 0)
+			if s.useUretprobe {
+				if l, err := sym.AttachUretprobe(exe, t.uprobes[s.uretprobe], pid); err == nil {
+					links = append(links, l)
+					continue
+				}
+			}
+			ls, err := sym.AttachUretprobes(exe, t.uprobes[s.uretprobe], pid)
 			links = append(links, ls...)
 			if err != nil {
 				log("failed to attach uretprobe "+s.uretprobe, err)
@@ -91,40 +104,140 @@ func (t *Tracer) attachUprobes(exePath string, ef *ELFFile, specs []uprobeSpec, 
 	return links
 }
 
-func (t *Tracer) AttachOpenSslUprobes(pid uint32) *UprobeKey {
+func (t *Tracer) AttachOpenSslUprobes(pid uint32) []UprobeKey {
 	if t.disableL7Tracing {
 		return nil
 	}
-	libPath := getSslLibPath(pid)
-	if libPath == "" {
-		return nil
-	}
 	log := uprobeLog(pid, "")
-	key, ok := t.AcquireGlobalUprobe(libPath, func() []link.Link {
-		ef, err := OpenELFFile(libPath)
+	exe, exeErr := os.Readlink(proc.Path(pid, "exe"))
+	isNode := exeErr == nil && apptype.IsNodejs(exe)
+	sslPath, cryptoPath, nodeLibPath := getOpenSslLibPaths(pid)
+
+	var keys []UprobeKey
+	if sslPath != "" {
+		if sslKey, ok := t.acquireGlobalUprobe("openssl", sslPath, func() []link.Link {
+			ef, err := OpenELFFile(sslPath)
+			if err != nil {
+				log("open elf", err)
+				return nil
+			}
+			defer ef.Close()
+
+			links := t.attachUprobes(sslPath, ef, 0, []uprobeSpec{
+				{symbol: "SSL_write", uprobe: "openssl_SSL_write_enter"},
+				{symbol: "SSL_read", uprobe: "openssl_SSL_read_enter", uretprobe: "openssl_SSL_read_exit"},
+				{symbol: "SSL_write_ex", uprobe: "openssl_SSL_write_ex_enter", optional: true},
+				{symbol: "SSL_read_ex", uprobe: "openssl_SSL_read_ex_enter", uretprobe: "openssl_SSL_read_exit", optional: true},
+			}, log)
+			if len(links) > 0 {
+				log("libssl uprobes attached (global)", nil)
+			}
+			return links
+		}); ok {
+			keys = append(keys, sslKey)
+		}
+	}
+
+	if !isNode {
+		return keys
+	}
+
+	exePath := proc.Path(pid, "root", exe)
+	bundledAttached := false
+	if key, ok := t.acquireGlobalUprobe("openssl", exePath, func() []link.Link {
+		ef, err := OpenELFFile(exePath)
 		if err != nil {
 			log("open elf", err)
 			return nil
 		}
 		defer ef.Close()
 
-		links := t.attachUprobes(libPath, ef, []uprobeSpec{
+		if _, err := ef.GetSymbol("SSL_read"); err != nil {
+			return nil
+		}
+		bioSym := nodeBioWriteSym
+		if _, err := ef.GetSymbol(bioSym); err != nil {
+			bioSym = "BIO_write"
+		}
+		useRet := useKernelUretprobe()
+		links := t.attachUprobes(exePath, ef, 0, []uprobeSpec{
 			{symbol: "SSL_write", uprobe: "openssl_SSL_write_enter"},
-			{symbol: "SSL_read", uprobe: "openssl_SSL_read_enter"},
-			{symbol: "SSL_read", uretprobe: "openssl_SSL_read_exit"},
-			{symbol: "SSL_write_ex", uprobe: "openssl_SSL_write_enter", optional: true},
-			{symbol: "SSL_read_ex", uprobe: "openssl_SSL_read_ex_enter", optional: true},
-			{symbol: "SSL_read_ex", uretprobe: "openssl_SSL_read_exit", optional: true},
+			{symbol: "SSL_read", uprobe: "openssl_SSL_read_enter", uretprobe: "openssl_SSL_read_exit", useUretprobe: useRet},
+			{symbol: "SSL_write_ex", uprobe: "openssl_SSL_write_ex_enter", optional: true},
+			{symbol: "SSL_read_ex", uprobe: "openssl_SSL_read_ex_enter", uretprobe: "openssl_SSL_read_exit", useUretprobe: useRet, optional: true},
+			{symbol: "SSL_set_bio", uprobe: "openssl_SSL_set_bio", optional: true},
+			{symbol: "SSL_free", uprobe: "openssl_SSL_free", optional: true},
+			{symbol: bioSym, uprobe: "openssl_BIO_write", optional: true},
 		}, log)
 		if len(links) > 0 {
 			log("libssl uprobes attached (global)", nil)
 		}
 		return links
-	})
-	if ok {
-		return &key
+	}); ok {
+		bundledAttached = true
+		keys = append(keys, key)
+		t.markTlsBioPid(pid)
 	}
-	return nil
+
+	if bundledAttached || sslPath == "" {
+		return keys
+	}
+
+	t.markTlsBioPid(pid)
+	nodeBioAttached := false
+	nodeBioPath := nodeLibPath
+	if nodeBioPath == "" {
+		nodeBioPath = exePath
+	}
+	if bioKey, ok := t.acquireGlobalUprobe("nodebio", nodeBioPath, func() []link.Link {
+		ef, err := OpenELFFile(nodeBioPath)
+		if err != nil {
+			return nil
+		}
+		defer ef.Close()
+
+		return t.attachUprobes(nodeBioPath, ef, 0, []uprobeSpec{
+			{symbol: nodeBioWriteSym, uprobe: "openssl_BIO_write", optional: true},
+		}, log)
+	}); ok {
+		nodeBioAttached = true
+		keys = append(keys, bioKey)
+	}
+
+	if !nodeBioAttached && cryptoPath != "" {
+		if cryptoKey, ok := t.acquireUprobe("libcrypto-bio", cryptoPath, pid, func() []link.Link {
+			ef, err := OpenELFFile(cryptoPath)
+			if err != nil {
+				log("open elf", err)
+				return nil
+			}
+			defer ef.Close()
+
+			return t.attachUprobes(cryptoPath, ef, pid, []uprobeSpec{
+				{symbol: "BIO_write", uprobe: "openssl_BIO_write", optional: true},
+			}, log)
+		}); ok {
+			keys = append(keys, cryptoKey)
+		}
+	}
+
+	if bioKey, ok := t.acquireGlobalUprobe("openssl-bio", sslPath, func() []link.Link {
+		ef, err := OpenELFFile(sslPath)
+		if err != nil {
+			log("open elf", err)
+			return nil
+		}
+		defer ef.Close()
+
+		return t.attachUprobes(sslPath, ef, 0, []uprobeSpec{
+			{symbol: "SSL_set_bio", uprobe: "openssl_SSL_set_bio", optional: true},
+			{symbol: "SSL_free", uprobe: "openssl_SSL_free", optional: true},
+		}, log)
+	}); ok {
+		keys = append(keys, bioKey)
+	}
+
+	return keys
 }
 
 func (t *Tracer) AttachGoTlsUprobes(pid uint32) (*UprobeKey, bool) {
@@ -171,7 +284,7 @@ func (t *Tracer) AttachGoTlsUprobes(pid uint32) (*UprobeKey, bool) {
 		}
 		defer ef.Close()
 
-		links := t.attachUprobes(exePath, ef, []uprobeSpec{
+		links := t.attachUprobes(exePath, ef, 0, []uprobeSpec{
 			{symbol: goTlsWriteSymbol, uprobe: "go_crypto_tls_write_enter"},
 			{symbol: goTlsReadSymbol, uprobe: "go_crypto_tls_read_enter"},
 			{symbol: goTlsReadSymbol, uretprobe: "go_crypto_tls_read_exit"},
@@ -282,7 +395,7 @@ func (t *Tracer) AttachJavaTlsUprobes(pid uint32, nativeLibPath string) *UprobeK
 		}
 		defer ef.Close()
 
-		links := t.attachUprobes(nativeLibPath, ef, []uprobeSpec{
+		links := t.attachUprobes(nativeLibPath, ef, 0, []uprobeSpec{
 			{symbol: "coroot_java_tls_write_enter", uprobe: "java_tls_write_enter"},
 			{symbol: "coroot_java_tls_read_exit", uprobe: "java_tls_read_exit"},
 			{symbol: "coroot_java_tls_engine_write", uprobe: "java_tls_engine_write", optional: true},
@@ -299,12 +412,13 @@ func (t *Tracer) AttachJavaTlsUprobes(pid uint32, nativeLibPath string) *UprobeK
 	return nil
 }
 
-func getSslLibPath(pid uint32) string {
+func getOpenSslLibPaths(pid uint32) (string, string, string) {
 	f, err := os.Open(proc.Path(pid, "maps"))
 	if err != nil {
-		return ""
+		return "", "", ""
 	}
 	defer f.Close()
+	var sslPath, cryptoPath, nodeLibPath string
 	scanner := bufio.NewScanner(f)
 	scanner.Split(bufio.ScanLines)
 	for scanner.Scan() {
@@ -313,12 +427,25 @@ func getSslLibPath(pid uint32) string {
 			continue
 		}
 		libPath := parts[5]
-		if strings.Contains(libPath, "libssl.so") {
+		if sslPath == "" && strings.Contains(libPath, "libssl.so") {
 			fullPath := proc.Path(pid, "root", libPath)
 			if _, err = os.Stat(fullPath); err == nil {
-				return fullPath
+				sslPath = fullPath
+			}
+		} else if cryptoPath == "" && strings.Contains(libPath, "libcrypto.so") {
+			fullPath := proc.Path(pid, "root", libPath)
+			if _, err = os.Stat(fullPath); err == nil {
+				cryptoPath = fullPath
+			}
+		} else if nodeLibPath == "" && strings.Contains(libPath, "libnode.so") {
+			fullPath := proc.Path(pid, "root", libPath)
+			if _, err = os.Stat(fullPath); err == nil {
+				nodeLibPath = fullPath
 			}
 		}
+		if sslPath != "" && cryptoPath != "" && nodeLibPath != "" {
+			break
+		}
 	}
-	return ""
+	return sslPath, cryptoPath, nodeLibPath
 }
