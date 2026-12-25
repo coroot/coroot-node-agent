@@ -66,6 +66,10 @@ func (s *Symbol) AttachUprobe(exe *link.Executable, prog *ebpf.Program, pid uint
 	return exe.Uprobe(s.Name(), prog, &link.UprobeOptions{Address: s.Address(), PID: int(pid)})
 }
 
+func (s *Symbol) AttachUretprobe(exe *link.Executable, prog *ebpf.Program, pid uint32) (link.Link, error) {
+	return exe.Uretprobe(s.Name(), prog, &link.UprobeOptions{Address: s.Address(), PID: int(pid)})
+}
+
 func (s *Symbol) AttachUretprobes(exe *link.Executable, prog *ebpf.Program, pid uint32) ([]link.Link, error) {
 	returnOffsets, err := s.ReturnOffsets()
 	if err != nil {

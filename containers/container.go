@@ -1496,8 +1496,8 @@ func (c *Container) attachTlsUprobes(tracer *ebpftracer.Tracer, pid uint32, canB
 		}
 	}
 	if !p.openSslUprobesChecked {
-		if key := tracer.AttachOpenSslUprobes(pid); key != nil {
-			p.addUprobeKey(*key)
+		for _, key := range tracer.AttachOpenSslUprobes(pid) {
+			p.addUprobeKey(key)
 		}
 		p.openSslUprobesChecked = true
 	}

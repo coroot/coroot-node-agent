@@ -77,7 +77,7 @@ struct connection {
     __u64 bytes_sent;
     __u64 bytes_received;
     __u8 is_inbound;
-    __u8 pad;
+    __u8 is_tls_bound;
     __s16 dns_prev;
     __s16 dns_last;
     __u8 pad2[2];
