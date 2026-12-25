@@ -126,7 +126,7 @@ struct ssl_conn {
 };
 
 struct tls_prefix_key {
-    __u8 bytes[TLS_PREFIX_MAX];
+    __u64 words[4];
     __u32 pid;
     __u8 len;
     __u8 pad[3];
@@ -169,14 +169,20 @@ static __always_inline int make_tls_prefix_key(struct tls_prefix_key *key, __u32
     if (copied < TLS_PREFIX_MIN || avail < TLS_PREFIX_MIN) {
         return 0;
     }
-    __u8 hdr[TLS_RECORD_HDR_LEN];
-    if (bpf_probe_read(hdr, sizeof(hdr), buf)) {
+    __u64 w[4] = {};
+    if (bpf_probe_read(w, sizeof(w), buf)) {
+        if (bpf_probe_read(w, TLS_PREFIX_MIN, buf)) {
+            return 0;
+        }
+        copied = TLS_PREFIX_MIN;
+    }
+    __u8 type = (__u8)w[0];
+    __u8 major = (__u8)(w[0] >> 8);
+    __u8 minor = (__u8)(w[0] >> 16);
+    if (type < 0x14 || type > 0x17 || major != 0x03 || minor > 0x04) {
         return 0;
     }
-    if (hdr[0] < 0x14 || hdr[0] > 0x17 || hdr[1] != 0x03 || hdr[2] > 0x04) {
-        return 0;
-    }
-    __u32 frag_len = ((__u32)hdr[3] << 8) | hdr[4];
+    __u32 frag_len = (((__u32)((w[0] >> 24) & 0xff)) << 8) | ((__u32)((w[0] >> 32) & 0xff));
     if (frag_len == 0) {
         return 0;
     }
@@ -191,21 +197,18 @@ static __always_inline int make_tls_prefix_key(struct tls_prefix_key *key, __u32
     if (key_len > TLS_PREFIX_MAX) {
         key_len = TLS_PREFIX_MAX;
     }
-    switch (key_len) {
-    case 32: if (bpf_probe_read(key->bytes, 32, buf)) return 0; break;
-    case 31: if (bpf_probe_read(key->bytes, 31, buf)) return 0; break;
-    case 30: if (bpf_probe_read(key->bytes, 30, buf)) return 0; break;
-    case 29: if (bpf_probe_read(key->bytes, 29, buf)) return 0; break;
-    case 28: if (bpf_probe_read(key->bytes, 28, buf)) return 0; break;
-    case 27: if (bpf_probe_read(key->bytes, 27, buf)) return 0; break;
-    case 26: if (bpf_probe_read(key->bytes, 26, buf)) return 0; break;
-    case 25: if (bpf_probe_read(key->bytes, 25, buf)) return 0; break;
-    case 24: if (bpf_probe_read(key->bytes, 24, buf)) return 0; break;
-    case 23: if (bpf_probe_read(key->bytes, 23, buf)) return 0; break;
-    case 22: if (bpf_probe_read(key->bytes, 22, buf)) return 0; break;
-    case 21: if (bpf_probe_read(key->bytes, 21, buf)) return 0; break;
-    default: return 0;
+    if (key_len <= 24) {
+        w[3] = 0;
+        if (key_len < 24) {
+            w[2] &= (~0ULL) >> ((24 - key_len) * 8);
+        }
+    } else if (key_len < 32) {
+        w[3] &= (~0ULL) >> ((32 - key_len) * 8);
     }
+    key->words[0] = w[0];
+    key->words[1] = w[1];
+    key->words[2] = w[2];
+    key->words[3] = w[3];
     key->pid = pid;
     key->len = (__u8)key_len;
     return 1;
@@ -471,7 +474,7 @@ int trace_enter_write(void *ctx, __u64 fd, __u16 is_tls, __u8 socket_only, char 
         payload = plain_buf;
         size = plain_size;
         is_tls = 1;
-    } else if (!is_tls) {
+    } else if (!is_tls && socket_only != 2) {
         if (!conn->is_tls_bound && size >= TLS_PREFIX_MIN) {
             tls_prefix_try_bind(cid, conn, payload, size, total_size);
         }
@@ -993,7 +996,7 @@ int sys_enter_sendmmsg(struct trace_event_raw_sys_enter_rw__stub* ctx) {
             return 0;
         }
         offset += sizeof(h);
-        trace_enter_write(ctx, ctx->fd, 0, 1, (char*)h.msg_hdr.msg_iov, 0, h.msg_hdr.msg_iovlen);
+        trace_enter_write(ctx, ctx->fd, 0, 2, (char*)h.msg_hdr.msg_iov, 0, h.msg_hdr.msg_iovlen);
     }
     return 0;
 }
