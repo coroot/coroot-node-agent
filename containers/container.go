@@ -633,7 +633,8 @@ func (c *Container) onListenClose(pid uint32, addr netaddr.IPPort) {
 }
 
 func (c *Container) onConnectionOpen(pid uint32, fd uint64, src, dst, actualDst netaddr.IPPort, timestamp uint64, failed bool, duration time.Duration) {
-	if common.PortFilter.ShouldBeSkipped(dst.Port()) {
+	// port 0 has no destination label, so failed connects to different hosts would collide
+	if dst.Port() == 0 || common.PortFilter.ShouldBeSkipped(dst.Port()) {
 		return
 	}
 	p := c.processes[pid]

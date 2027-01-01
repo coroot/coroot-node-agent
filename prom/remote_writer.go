@@ -194,7 +194,11 @@ func (a *Agent) scrape() error {
 
 	mfs, err := a.reg.Gather()
 	if err != nil {
-		return err
+		// Gather still returns the metrics that passed its checks
+		if len(mfs) == 0 {
+			return err
+		}
+		klog.Warningln("failed to gather some metrics:", err)
 	}
 	wr := buildWriteRequest(mfs, timestamp, a.labels)
 	for i, part := range splitWriteRequest(wr, maxWriteRequestSize) {
